@@ -843,6 +843,43 @@ namespace Yua
                 uint32_t size = 0;
             };
 
+            void TryShortWindowCompression(const std::vector<unsigned char>& payload,
+                                          std::vector<unsigned char>& compressed)
+            {
+                // 相邻的已排序资源名经常只差几位。512 字节窗口和较小的块适合这类局部重复。
+                // 只给候选流当前最小体积的空间；装不下时直接沿用原结果。
+                std::vector<unsigned char> candidate;
+                try
+                {
+                    candidate.resize(std::min(compressed.size(), payload.size()));
+                }
+                catch (const std::bad_alloc&)
+                {
+                    return; // 已有可写出的结果。
+                }
+                constexpr int windowBits = 9;
+                constexpr int memLevel = 5;
+                z_stream stream{};
+                if (::deflateInit2(&stream, Z_BEST_COMPRESSION, Z_DEFLATED, windowBits,
+                                   memLevel, Z_DEFAULT_STRATEGY) != Z_OK)
+                {
+                    return;
+                }
+
+                stream.next_in = const_cast<Bytef*>(payload.data());
+                stream.avail_in = static_cast<uInt>(payload.size());
+                stream.next_out = candidate.data();
+                stream.avail_out = static_cast<uInt>(candidate.size());
+                const int status = ::deflate(&stream, Z_FINISH);
+                const size_t written = stream.total_out;
+                ::deflateEnd(&stream);
+                if (status == Z_STREAM_END && written < candidate.size())
+                {
+                    candidate.resize(written);
+                    compressed.swap(candidate);
+                }
+            }
+
             void AppendChunk(std::vector<unsigned char>& payload, std::vector<ChunkEntry>& table,
                              uint16_t id, const std::vector<unsigned char>& body)
             {
@@ -1960,12 +1997,11 @@ namespace Yua
                 return std::vector<unsigned char>();
             }
 
-            std::vector<unsigned char> stored = payload;
-            uint32_t flags = 0u;
+            std::vector<unsigned char> compressed;
             if (!payload.empty())
             {
                 uLongf bound = ::compressBound(static_cast<uLong>(payload.size()));
-                std::vector<unsigned char> compressed(static_cast<size_t>(bound));
+                compressed.resize(static_cast<size_t>(bound));
                 const int status = ::compress2(compressed.data(), &bound, payload.data(),
                                                static_cast<uLong>(payload.size()), Z_DEFAULT_COMPRESSION);
                 if (status != Z_OK)
@@ -1974,20 +2010,17 @@ namespace Yua
                     return std::vector<unsigned char>();
                 }
                 compressed.resize(static_cast<size_t>(bound));
-                // 压不小就不压：flags 如实反映 payload 形态，读侧照 flags 走。
-                if (compressed.size() < payload.size())
-                {
-                    stored.swap(compressed);
-                    flags |= kFlagZlib;
-                }
+                TryShortWindowCompression(payload, compressed);
             }
 
+            const bool useZlib = compressed.size() < payload.size();
+            const auto& stored = useZlib ? compressed : payload;
             std::vector<unsigned char> out;
             out.reserve(kHeaderSize + table.size() * 12u + stored.size());
             AppendU32(out, kMagic);
             AppendU16(out, kFormatVersion);
             AppendU16(out, kHeaderSize);
-            AppendU32(out, flags);
+            AppendU32(out, useZlib ? kFlagZlib : 0u);
             AppendU32(out, payload.empty() ? 0u : Crc32(payload.data(), payload.size()));
             AppendU32(out, static_cast<uint32_t>(table.size()));
 
