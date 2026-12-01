@@ -126,7 +126,7 @@ function RestoreOverlay() {
               {running ? (
                 <button className="btn-danger" onClick={() => s.send({ type: "stopRestore" })}>{t.stopRestore}</button>
               ) : (
-                <button className="btn-primary" style={{ width: "auto" }} onClick={() => s.send({ type: "startRestore", opts })}>
+                <button className="btn-primary" onClick={() => s.send({ type: "startRestore", opts })}>
                   <span>{t.start}</span>
                 </button>
               )}
@@ -135,68 +135,76 @@ function RestoreOverlay() {
           </>
         }
       >
-        <div className="row">
-          <label className="grow">{t.outputDir}<input className="field" value={opts.outputDir} onChange={(e) => setOpts({ ...opts, outputDir: e.target.value })} /></label>
-          <label>{t.threads}<input className="field" type="number" min={1} max={32} value={opts.threads} onChange={(e) => setOpts({ ...opts, threads: Math.max(1, Math.min(32, Number(e.target.value) || 1)) })} style={{ width: 88 }} /></label>
+        <div className="restore-top">
+          <div className="restore-opts">
+            <div className="field-row">
+              <label className="grow">{t.outputDir}<input className="field" value={opts.outputDir} onChange={(e) => setOpts({ ...opts, outputDir: e.target.value })} /></label>
+              <label className="threads">{t.threads}<input className="field" type="number" min={1} max={32} value={opts.threads} onChange={(e) => setOpts({ ...opts, threads: Math.max(1, Math.min(32, Number(e.target.value) || 1)) })} /></label>
+            </div>
+            <div className="opt-toggles">
+              <button type="button" className="chip" aria-pressed={opts.keepUnresolved} onClick={() => setOpts({ ...opts, keepUnresolved: !opts.keepUnresolved })}>
+                <FileQuestion size={14} /><span>{s.locale === "zh" ? "保留未还原" : t.keepUnresolved}</span>
+              </button>
+              <button type="button" className="chip" aria-pressed={opts.inferNames} onClick={() => setOpts({ ...opts, inferNames: !opts.inferNames })}>
+                <Sparkles size={14} /><span>{s.locale === "zh" ? "推测文件名" : t.infer}</span>
+              </button>
+              <button type="button" className="icon-btn" aria-expanded={optHelp} aria-controls="restore-opt-help" onClick={() => setOptHelp((v) => !v)}>
+                <HelpCircle size={15} />
+                <span className="note">{s.locale === "zh" ? "说明" : "Help"}</span>
+              </button>
+            </div>
+            {optHelp && (
+              <p className="opt-help note" id="restore-opt-help" tabIndex={0}>
+                {t.keepUnresolved} {t.infer}
+              </p>
+            )}
+          </div>
+          <div className="restore-hero">
+            <Ring
+              value={overall}
+              label={t.result}
+              sub={failed ? localizeText(s.job.error || s.job.text, s.locale) : done && s.restoreStats.finalRate != null
+                ? `${fmtPct(s.restoreStats.finalRate)} · ${fmtInt(s.restoreStats.restored)} / ${fmtInt(s.restoreStats.hashed)}`
+                : `${fmtInt(Math.max(processed, s.restoreStats.done))} / ${fmtInt(total || s.restoreStats.total)}`}
+            />
+            {s.mining && <p className="note">{localizeText(s.mining, s.locale)}</p>}
+          </div>
         </div>
-        <div className="opt-toggles">
-          <button type="button" className="chip" aria-pressed={opts.keepUnresolved} onClick={() => setOpts({ ...opts, keepUnresolved: !opts.keepUnresolved })}>
-            <FileQuestion size={14} /><span>{s.locale === "zh" ? "保留未还原" : t.keepUnresolved}</span>
-          </button>
-          <button type="button" className="chip" aria-pressed={opts.inferNames} onClick={() => setOpts({ ...opts, inferNames: !opts.inferNames })}>
-            <Sparkles size={14} /><span>{s.locale === "zh" ? "推测文件名" : t.infer}</span>
-          </button>
-          <button type="button" className="icon-btn" aria-expanded={optHelp} aria-controls="restore-opt-help" onClick={() => setOptHelp((v) => !v)}>
-            <HelpCircle size={15} />
-            <span className="note">{s.locale === "zh" ? "说明" : "Help"}</span>
-          </button>
-        </div>
-        {optHelp && (
-          <p className="opt-help note" id="restore-opt-help" tabIndex={0}>
-            {t.keepUnresolved} {t.infer}
-          </p>
-        )}
-        <div className="restore-hero">
-          <Ring
-            value={overall}
-            label={t.result}
-            sub={failed ? localizeText(s.job.error || s.job.text, s.locale) : done && s.restoreStats.finalRate != null
-              ? `${fmtPct(s.restoreStats.finalRate)} · ${fmtInt(s.restoreStats.restored)} / ${fmtInt(s.restoreStats.hashed)}`
-              : `${fmtInt(Math.max(processed, s.restoreStats.done))} / ${fmtInt(total || s.restoreStats.total)}`}
-          />
-          {s.mining && <p className="note">{localizeText(s.mining, s.locale)}</p>}
-        </div>
-        <div className="split-lib" style={{ marginTop: 8, height: 360 }}>
+        <div className="split-lib restore-split">
           <div>
-            <h2 style={{ fontSize: 13, margin: "0 0 8px" }}>{t.taskOverview}</h2>
+            <h2 className="section-h">{t.taskOverview}</h2>
             <div className="pack-list">
-              {s.restoreTasks.map((task, i) => (
-                <div key={task.id} className="pack-row" data-tone={i % 6}>
-                  <span className="idx" style={{ width: 32, height: 32, borderRadius: 10, display: "grid", placeItems: "center", background: "color-mix(in srgb, var(--hibiscus-ink) 50%, transparent)" }}><FileArchive size={15} /></span>
-                  <span>
-                    <b>{task.pack}</b>
+              {s.restoreTasks.map((task) => (
+                <div key={task.id} className="pack-row" data-status={task.status}>
+                  <span className="pack-ico" aria-hidden><FileArchive size={15} /></span>
+                  <div>
+                    <b title={task.pack}>{task.pack}</b>
                     <small title={task.current}>{statusLabel(t, task.status)} · {midTrunc(task.current, 28)}</small>
-                  </span>
-                  <span className="pct num">{Math.round(task.progress * 100)}%</span>
+                    <Meter value={task.progress} good={task.status === "done"} />
+                  </div>
+                  <span className="num">{Math.round(task.progress * 100)}%</span>
                 </div>
               ))}
               {!s.restoreTasks.length && <div className="empty">{s.locale === "zh" ? "点「开始」后出现分包进度。" : "Packs appear after you start."}</div>}
             </div>
           </div>
           <div>
-            <h2 style={{ fontSize: 13, margin: "0 0 8px" }}>{t.detailLog}</h2>
+            <h2 className="section-h">{t.detailLog}</h2>
             <VirtualList
               className="log-list"
               items={s.logs.filter((l) => l.source === "Restore" || l.source === "YuaExtract").slice(-400)}
               rowHeight={22}
               empty={<div className="empty">{t.emptyLogs}</div>}
-              render={(l) => (
-                <div className="log-row">
-                  <span>{fmtTime(l.ts)}</span>
-                  <span className={`lvl-${l.level}`}>{l.level}</span>
-                  <span>{localizeText(l.message, s.locale)}</span>
-                </div>
-              )}
+              render={(l) => {
+                const message = localizeText(l.message, s.locale);
+                return (
+                  <div className="log-row">
+                    <span>{fmtTime(l.ts)}</span>
+                    <span className={`lvl-${l.level}`}>{l.level}</span>
+                    <span title={message}>{message}</span>
+                  </div>
+                );
+              }}
             />
           </div>
         </div>
@@ -237,8 +245,8 @@ function CollectOverlay() {
         </>
       }
     >
-      <div className="split-lib" style={{ height: "auto", marginBottom: 16 }}>
-        <div className="sketch" style={{ padding: 14 }}>
+      <div className="split-lib collect-grid">
+        <div className="sketch">
           <dl className="kv">
             <dt>{t.game}</dt><dd><PathLine path={s.workspace.exe} /></dd>
             <dt>{t.workspace}</dt><dd><PathLine path={s.workspace.workspace} /></dd>
@@ -247,12 +255,12 @@ function CollectOverlay() {
             <dt>{t.denom}</dt><dd><PathLine path={s.workspace.extractDir} /></dd>
           </dl>
         </div>
-        <div className="sketch" style={{ padding: 14 }}>
+        <div className="sketch collect-stat">
           <p>DirectoryHash <span className="num">{fmtInt(c.dirHit)} / {fmtInt(c.dirTotal)} · {fmtPct(c.dirTotal ? c.dirHit / c.dirTotal : 0, 0)}</span></p>
           <Meter value={c.dirTotal ? c.dirHit / c.dirTotal : 0} />
-          <p style={{ marginTop: 10 }}>FileNameHash <span className="num">{fmtInt(c.fileHit)} / {fmtInt(c.fileTotal)} · {fmtPct(c.fileTotal ? c.fileHit / c.fileTotal : 0, 0)}</span></p>
-          <Meter value={c.fileTotal ? c.fileHit / c.fileTotal : 0} />
-          <p style={{ marginTop: 12 }}>{t.rate}：<span className="num">{fmtPct(rate, 1)}</span></p>
+          <p>FileNameHash <span className="num">{fmtInt(c.fileHit)} / {fmtInt(c.fileTotal)} · {fmtPct(rate, 0)}</span></p>
+          <Meter value={rate} />
+          <p className="collect-rate">{t.rate}<span className="num">{fmtPct(rate, 1)}</span></p>
         </div>
       </div>
       <div className="row">
@@ -260,11 +268,11 @@ function CollectOverlay() {
         <button className="chip" aria-pressed={tab === "dir"} onClick={() => setTab("dir")}>DirectoryHash {t.liveLog}</button>
       </div>
       <VirtualList
-        className="log-list"
+        className="log-list collect-log"
         items={lines}
         rowHeight={22}
         empty={<div className="empty">{t.collectReady}</div>}
-        render={(line) => <div className="path">{line}</div>}
+        render={(line) => <div className="path" title={line}>{line}</div>}
       />
     </Frame>
   );
@@ -292,7 +300,7 @@ function BatchOverlay() {
             {running ? (
               <button className="btn-danger" onClick={() => s.send({ type: "stopBatch" })}>{t.cancel}</button>
             ) : (
-              <button className="btn-primary" style={{ width: "auto" }} onClick={() => s.send({ type: "startBatch", outputDir: out, threads })}>{t.start}</button>
+              <button className="btn-primary" onClick={() => s.send({ type: "startBatch", outputDir: out, threads })}>{t.start}</button>
             )}
             <button className="btn" onClick={() => s.openOverlay("batch", false)}>{t.back}</button>
           </div>
@@ -302,7 +310,6 @@ function BatchOverlay() {
       <div
         className="sketch drop-stage empty"
         data-hot={hot}
-        style={{ minHeight: 120, marginBottom: 12 }}
         onDragOver={(e) => { e.preventDefault(); setHot(true); }}
         onDragLeave={() => setHot(false)}
         onDrop={(e) => {
@@ -316,22 +323,23 @@ function BatchOverlay() {
         onClick={() => addFiles(window.__YUA_MOCK__ ? ["data.xp3", "patch.xp3", "voice.xp3"] : [])}
         role="button"
         tabIndex={0}
-        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); addFiles([]); } }}
+        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.currentTarget.click(); } }}
       >
-        <h2 style={{ fontSize: 16 }}>{t.dropXp3}</h2>
+        <span className="drop-ico" aria-hidden><FileArchive size={18} /></span>
+        <h2>{t.dropXp3}</h2>
       </div>
-      <div className="row">
+      <div className="field-row">
         <label className="grow">{t.output}<input className="field" value={out} onChange={(e) => setOut(e.target.value)} /></label>
-        <label>{t.threads}<input className="field" type="number" min={1} max={32} value={threads} onChange={(e) => setThreads(Math.max(1, Math.min(32, Number(e.target.value) || 1)))} style={{ width: 88 }} /></label>
+        <label className="threads">{t.threads}<input className="field" type="number" min={1} max={32} value={threads} onChange={(e) => setThreads(Math.max(1, Math.min(32, Number(e.target.value) || 1)))} /></label>
       </div>
-      <div className="pack-list" style={{ marginTop: 12 }}>
-        {s.batchTasks.map((task, i) => (
-          <div key={task.id} className="pack-row" data-tone={["rose", "lilac", "mint", "peach"][i % 4]} data-status={task.status}>
-            <FileArchive size={16} />
-            <div className="grow">
-              <b>{task.file}</b>
-              <small>{statusLabel(t, task.status)} · {task.detail} · {task.size}</small>
-              <Meter value={task.progress} />
+      <div className="pack-list batch-list">
+        {s.batchTasks.map((task) => (
+          <div key={task.id} className="pack-row" data-status={task.status}>
+            <span className="pack-ico" aria-hidden><FileArchive size={15} /></span>
+            <div>
+              <b title={task.file}>{task.file}</b>
+              <small title={task.detail}>{statusLabel(t, task.status)} · {task.detail} · {task.size}</small>
+              <Meter value={task.progress} good={task.status === "done"} />
             </div>
             <span className="num">{Math.round(task.progress * 100)}%</span>
           </div>
@@ -406,7 +414,7 @@ function OnlineOverlay() {
           </span>
           <div className="row">
             <button className="btn" disabled={running} onClick={() => s.send({ type: "fetchIndex", endpoint })}>{t.fetchIndex}</button>
-            <button className="btn-primary" style={{ width: "auto" }} disabled={!selected || running} onClick={async () => {
+            <button className="btn-primary" disabled={!selected || running} onClick={async () => {
               if (!selected) return;
               if (selected.status === "local-richer") {
                 const localCount = selected.localEntryCount ?? selected.fileCount;
@@ -443,12 +451,12 @@ function OnlineOverlay() {
           </button>
         )}
       </div>
-      <p className="note" style={{ marginTop: 8 }}>{t.onlineNote}</p>
+      <p className="note online-note">{t.onlineNote}</p>
 
       <div className="source-bar">
         <div className="source-bar-head">
           <span className="note source-summary" title={activeChain}>{t.sourceLabel} <b>{activeChain}</b></span>
-          <button type="button" className="btn compact-btn" onClick={() => setSourcesOpen((v) => !v)}>
+          <button type="button" className="btn compact-btn" aria-expanded={sourcesOpen} onClick={() => setSourcesOpen((v) => !v)}>
             <Settings2 size={13} />{sourcesOpen ? t.collapseSources : t.manageSources}
           </button>
         </div>
@@ -457,7 +465,7 @@ function OnlineOverlay() {
             <div className="source-list">
               {draftSources.map((src, idx) => (
                 <div key={`${src.name}-${src.prefix}-${idx}`} className="source-item">
-                  <label className="row grow" style={{ cursor: "pointer", minWidth: 0 }}>
+                  <label className="row grow">
                     <input
                       type="checkbox"
                       checked={src.enabled}
@@ -467,12 +475,12 @@ function OnlineOverlay() {
                         setDraftSources(copy);
                       }}
                     />
-                    <span className="source-name">{src.name}</span>
+                    <span className="source-name" title={src.name}>{src.name}</span>
                     <span className="note source-prefix" title={src.prefix || t.sourceDirectTag}>
                       {src.prefix || t.sourceDirectTag}
                     </span>
                   </label>
-                  <div className="row" style={{ gap: 4 }}>
+                  <div className="row source-row-actions">
                     <button type="button" className="btn icon-mini" disabled={idx === 0} onClick={() => moveSource(idx, -1)} aria-label="Up"><ArrowUp size={12} /></button>
                     <button type="button" className="btn icon-mini" disabled={idx === draftSources.length - 1} onClick={() => moveSource(idx, 1)} aria-label="Down"><ArrowDown size={12} /></button>
                     {src.prefix !== "" && draftSources.length > 1 && (
@@ -490,8 +498,8 @@ function OnlineOverlay() {
               ))}
             </div>
             <div className="source-add">
-              <input className="field" placeholder={t.sourceNamePh} value={newName} onChange={(e) => setNewName(e.target.value)} style={{ flex: "0 0 148px" }} />
-              <input className="field grow" placeholder={t.sourcePrefixPh} value={newPrefix} onChange={(e) => setNewPrefix(e.target.value)} />
+              <input className="field name" placeholder={t.sourceNamePh} aria-label={t.sourceNamePh} value={newName} onChange={(e) => setNewName(e.target.value)} />
+              <input className="field grow" placeholder={t.sourcePrefixPh} aria-label={t.sourcePrefixPh} value={newPrefix} onChange={(e) => setNewPrefix(e.target.value)} />
               <button
                 type="button"
                 className="btn compact-btn"
@@ -508,11 +516,11 @@ function OnlineOverlay() {
                 <Plus size={13} />{t.sourceAdd}
               </button>
             </div>
-            <div className="row" style={{ justifyContent: "flex-end", marginTop: 8 }}>
+            <div className="source-actions">
               <button type="button" className="btn compact-btn" onClick={() => s.send({ type: "resetDownloadSources" })}>
                 <RotateCcw size={13} />{t.sourceReset}
               </button>
-              <button type="button" className="btn-primary compact-btn" style={{ width: "auto" }} onClick={() => s.send({ type: "saveDownloadSources", sources: draftSources })}>
+              <button type="button" className="btn-primary compact-btn" onClick={() => s.send({ type: "saveDownloadSources", sources: draftSources })}>
                 {t.sourceSave}
               </button>
             </div>
@@ -520,19 +528,19 @@ function OnlineOverlay() {
         )}
       </div>
 
-      {s.remoteError && <p className="note" style={{ color: "var(--bad)", marginTop: 8, whiteSpace: "pre-wrap" }}>{s.remoteError}</p>}
-      {running && <div style={{ marginTop: 10 }}><Meter value={s.job.progress} /></div>}
-      <table className="table" style={{ marginTop: 12 }}>
+      {s.remoteError && <p className="note online-error" role="alert">{s.remoteError}</p>}
+      {running && <div className="online-meter"><Meter value={s.job.progress} /></div>}
+      <table className="table">
         <thead><tr><th>{t.publisher}</th><th>{t.title}</th><th>{t.remoteCount}</th><th>{t.st}</th></tr></thead>
         <tbody>
           {s.remotes.map((r) => {
             const count = r.remoteEntryCount ?? (r.remoteDirCount + r.remoteFileCount);
             return (
-              <tr key={r.id} onClick={() => setSel(r.id)} style={{ background: sel === r.id ? "var(--blush)" : undefined, cursor: "pointer" }}>
+              <tr key={r.id} onClick={() => setSel(r.id)} data-selected={sel === r.id}>
                 <td>{r.publisher}</td>
                 <td>
-                  <span>{r.title}</span>
-                  {r.version && <small className="note" style={{ marginLeft: 6 }}>v{r.version.replace(/^v/i, "")}</small>}
+                  <button type="button" className="table-pick" aria-pressed={sel === r.id}>{r.title}</button>
+                  {r.version && <small className="ver">v{r.version.replace(/^v/i, "")}</small>}
                 </td>
                 <td className="num" title={r.remoteDirCount > 0 || r.remoteFileCount > 0 ? `${fmtInt(r.remoteDirCount)} / ${fmtInt(r.remoteFileCount)}` : undefined}>
                   {count > 0 ? `${fmtInt(count)} ${t.entriesUnit}` : "0"}
@@ -583,18 +591,20 @@ function MetaOverlay() {
           <span />
           <div className="row">
             <button className="btn" onClick={() => s.openOverlay("meta", false)}>{t.cancel}</button>
-            <button className="btn-primary" style={{ width: "auto" }} onClick={() => { s.set({ draftMeta: meta }); s.send({ type: "saveMeta", meta }); s.openOverlay("meta", false); }}>{t.ok}</button>
+            <button className="btn-primary" onClick={() => { s.set({ draftMeta: meta }); s.send({ type: "saveMeta", meta }); s.openOverlay("meta", false); }}>{t.ok}</button>
           </div>
         </>
       }
     >
-      {(["publisher", "title", "contributor", "version", "date"] as const).map((k) => (
-        <label key={k} style={{ display: "block", marginBottom: 10 }}>
-          {k === "publisher" ? t.publisher : k === "title" ? t.title : k === "contributor" ? t.contributor : k === "version" ? t.version : t.date}
-          <input className="field" value={meta[k]} onChange={(e) => setMeta({ ...meta, [k]: e.target.value })} />
-        </label>
-      ))}
-      <label>{t.comment}<textarea className="field" rows={4} value={meta.comment} onChange={(e) => setMeta({ ...meta, comment: e.target.value })} /></label>
+      <div className="form-stack">
+        {(["publisher", "title", "contributor", "version", "date"] as const).map((k) => (
+          <label key={k}>
+            {k === "publisher" ? t.publisher : k === "title" ? t.title : k === "contributor" ? t.contributor : k === "version" ? t.version : t.date}
+            <input className="field" value={meta[k]} onChange={(e) => setMeta({ ...meta, [k]: e.target.value })} />
+          </label>
+        ))}
+        <label>{t.comment}<textarea className="field" rows={4} value={meta.comment} onChange={(e) => setMeta({ ...meta, comment: e.target.value })} /></label>
+      </div>
     </Frame>
   );
 }
@@ -612,13 +622,13 @@ function LegacyOverlay() {
   return (
     <Frame id="legacy" title={t.legacyTitle} narrow>
       <p className="note">{t.legacyNote}</p>
-      <div className="stack" style={{ marginTop: 12 }}>
+      <div className="stack legacy-actions">
         {actions.map(([id, label]) => (
           <button key={id} className="btn btn-wide" onClick={() => s.send({ type: "openLegacy", action: id })}>{label}</button>
         ))}
       </div>
       {s.job.kind === "static-key" && s.job.status === "running" && (
-        <div style={{ marginTop: 16 }}><Meter value={s.job.progress} /></div>
+        <div className="legacy-progress"><Meter value={s.job.progress} /></div>
       )}
     </Frame>
   );
@@ -628,7 +638,7 @@ function NotesOverlay() {
   const s = useStore();
   return (
     <Frame id="notes" title={s.t.notes} narrow>
-      <pre className="note" style={{ whiteSpace: "pre-wrap", fontFamily: "var(--mono)" }}>{s.notes}</pre>
+      <pre className="notes-pre">{s.notes}</pre>
     </Frame>
   );
 }
@@ -686,7 +696,7 @@ function Palette() {
             if (e.key === "Enter") cmds[i]?.run();
             if (e.key === "Escape") s.set({ palette: false });
           }} />
-        <div className="body-pad" style={{ padding: 8, maxHeight: 360 }}>
+        <div className="body-pad">
           {cmds.map((c, idx) => (
             <button key={c.id} className="cmd" data-active={idx === i} onMouseEnter={() => setI(idx)} onClick={c.run}>
               {c.label}
@@ -711,12 +721,12 @@ function ConfirmDialog() {
     <div className="scrim">
       <div ref={ref} className="dialog narrow" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
         <header><h3 id="confirm-title">{c.title}</h3></header>
-        <div className="body-pad"><p className="note" style={{ whiteSpace: "pre-wrap" }}>{c.body}</p></div>
+        <div className="body-pad"><p className="note confirm-body">{c.body}</p></div>
         <footer>
           <span />
           <div className="row">
             <button className="btn" onClick={() => pick(false)}>{c.cancel}</button>
-            <button className={c.danger ? "btn-danger" : "btn-primary"} style={{ width: "auto" }} onClick={() => pick(true)}>{c.ok}</button>
+            <button className={c.danger ? "btn-danger" : "btn-primary"} onClick={() => pick(true)}>{c.ok}</button>
           </div>
         </footer>
       </div>
@@ -749,14 +759,15 @@ export function LogDrawer() {
   const s = useStore();
   const last = s.logs[s.logs.length - 1];
   const taskOpen = s.overlays.restore || s.overlays.collect || s.overlays.batch;
+  const summary = taskOpen ? s.t.logInWindow : last ? localizeText(last.message, s.locale) : s.t.emptyLogs;
   return (
-    <div className="log-drawer" data-open={s.logOpen ? "true" : "false"} style={{ height: s.logOpen ? s.logHeight : 32 }}>
-      <button type="button" className="log-h" onClick={() => s.set({ logOpen: !s.logOpen })}>
-        <div className="row">
-          <span>&gt;_ {s.t.logLabel}</span>
-          <span style={{ opacity: 0.7 }}>{taskOpen ? s.t.logInWindow : last ? localizeText(last.message, s.locale) : s.t.emptyLogs}</span>
-        </div>
-        <span>{s.logOpen ? "▾" : "▴"} · {s.logs.length}</span>
+    <div className="log-drawer" style={{ height: s.logOpen ? s.logHeight : 32 }}>
+      <button type="button" className="log-h" aria-expanded={s.logOpen} onClick={() => s.set({ logOpen: !s.logOpen })}>
+        <span className="row">
+          <span className="log-tag">&gt;_ {s.t.logLabel}</span>
+          <span className="log-last" title={summary}>{summary}</span>
+        </span>
+        <span className="log-count">{s.logOpen ? "▾" : "▴"} · {s.logs.length}</span>
       </button>
       {s.logOpen && (
         <VirtualList
@@ -764,13 +775,16 @@ export function LogDrawer() {
           items={s.logs}
           rowHeight={20}
           empty={<div className="empty">{s.t.emptyLogs}</div>}
-          render={(l) => (
-            <div className="log-row">
-              <span>{fmtTime(l.ts)}</span>
-              <span className={`lvl-${l.level}`}>{l.source}</span>
-              <span className={`lvl-${l.level}`}>{localizeText(l.message, s.locale)}</span>
-            </div>
-          )}
+          render={(l) => {
+            const message = localizeText(l.message, s.locale);
+            return (
+              <div className="log-row">
+                <span>{fmtTime(l.ts)}</span>
+                <span className={`lvl-${l.level}`} title={l.source}>{l.source}</span>
+                <span className={`lvl-${l.level}`} title={message}>{message}</span>
+              </div>
+            );
+          }}
         />
       )}
     </div>

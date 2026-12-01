@@ -95,7 +95,7 @@ export function App() {
   const greetSub = s.tab === "library"
     ? (s.locale === "zh" ? `${fmtInt(s.library.length)} 份` : `${s.library.length} sets`)
     : s.tab === "make"
-    ? (s.locale === "zh" ? "把这次整理成扩展集" : "Pack this run into a set.")
+    ? s.t.makeTitle
     : s.tab === "about"
     ? (s.t.tagline)
     : jobLive
@@ -156,9 +156,10 @@ export function App() {
           </nav>
         </div>
         <div className="title-right">
-          <button className="ghost" title={t.paletteHint} onClick={() => s.set({ palette: true })}>
-            <Search size={14} />
-            <span className="kbd">Ctrl+K</span>
+          <button className="ghost" aria-label={t.search} title={t.paletteHint} onClick={() => s.set({ palette: true })}>
+            <Search size={14} aria-hidden />
+            <span className="ghost-label">{t.search}</span>
+            <span className="kbd" aria-hidden>Ctrl+K</span>
           </button>
           <button className="icon-btn" aria-label={t.settings} onClick={() => s.openOverlay("settings")}>
             <Settings size={16} />
@@ -200,18 +201,12 @@ export function App() {
           <p>{greetSub}</p>
         </div>
       </div>
-      <div className="stage">
+      <main className="stage">
         {s.tab === "home" && <HomeScreen />}
-        {s.tab === "make" && (
-          <div style={{ flex: 1, minWidth: 0, overflow: "hidden" }}><MakeScreen /></div>
-        )}
-        {s.tab === "library" && (
-          <div style={{ flex: 1, minWidth: 0, overflow: "hidden" }}><LibraryScreen /></div>
-        )}
-        {s.tab === "about" && (
-          <div style={{ flex: 1, minWidth: 0, overflow: "hidden" }}><AboutScreen /></div>
-        )}
-      </div>
+        {s.tab === "make" && <div className="stage-page"><MakeScreen /></div>}
+        {s.tab === "library" && <div className="stage-page"><LibraryScreen /></div>}
+        {s.tab === "about" && <div className="stage-page"><AboutScreen /></div>}
+      </main>
       <LogDrawer />
       </div>
       <OverlayRoot />

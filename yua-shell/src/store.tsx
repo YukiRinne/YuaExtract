@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, type ReactNode } from "react";
 import { createHostBridge, nextReqId, type HostBridge } from "./bridge";
+import { DEFAULT_ACCENT_HEX, INK_LIGHT, accentFill, accentText, effectiveInk, parseHex, toCss } from "./lib/color";
 import { messages, type Messages } from "./i18n";
 import type {
   BatchStats,
@@ -114,8 +115,8 @@ const emptyWs: WorkspaceSnapshot = {
 const initial: UiState = {
   locale: "zh",
   theme: "light",
-  accent: "#d4537e",
-  ink: "#2a2440",
+  accent: DEFAULT_ACCENT_HEX,
+  ink: INK_LIGHT,
   tab: "home",
   mode: "classic",
   info: null,
@@ -287,55 +288,52 @@ interface Store extends UiState {
   notify: (title: string, body?: string, level?: ToastItem["level"]) => void;
 }
 
-function rgbOf(hex: string): [number, number, number] {
-  const raw = hex.trim().replace("#", "");
-  const full = raw.length === 3 ? raw.split("").map((c) => c + c).join("") : raw;
-  const n = Number.parseInt(full, 16);
-  if (!Number.isFinite(n) || full.length !== 6) return [212, 83, 126];
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-}
-
-function mix(a: [number, number, number], b: [number, number, number], towardB: number) {
-  const c = (i: number) => Math.round(a[i] + (b[i] - a[i]) * towardB);
-  return `rgb(${c(0)} ${c(1)} ${c(2)})`;
-}
-
 const Ctx = createContext<Store | null>(null);
+const PREFS_KEY = "yua-shell-prefs";
 let bridgeRef: HostBridge | null = null;
 
+function withSavedPrefs(base: UiState): UiState {
+  // Read before the persistence effect, including when StrictMode remounts it.
+  try {
+    const saved = localStorage.getItem(PREFS_KEY);
+    if (!saved) return base;
+    const prefs = JSON.parse(saved);
+    if (!prefs || typeof prefs !== "object") return base;
+    return {
+      ...base,
+      theme: prefs.theme === "dark" || prefs.theme === "light" ? prefs.theme : base.theme,
+      locale: prefs.locale === "en" || prefs.locale === "zh" ? prefs.locale : base.locale,
+      accent: typeof prefs.accent === "string" ? prefs.accent : base.accent,
+      ink: typeof prefs.ink === "string" ? prefs.ink : base.ink,
+    };
+  } catch {
+    return base;
+  }
+}
+
 export function StoreProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, initial);
+  const [state, dispatch] = useReducer(reducer, initial, withSavedPrefs);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = state.theme;
-    document.documentElement.lang = state.locale === "en" ? "en" : "zh-CN";
-    const accent = rgbOf(state.accent);
-    const ink = rgbOf(state.ink);
-    const ground = state.theme === "dark" ? rgbOf("#141018") : rgbOf("#f7f2f5");
-    const wash = state.theme === "dark" ? 0.86 : 0.9;
-    const root = document.documentElement.style;
-    root.setProperty("--hibiscus", state.accent);
-    root.setProperty("--accent", state.accent);
-    root.setProperty("--ink", state.ink);
-    root.setProperty("--paper", mix(accent, ground, wash));
-    root.setProperty("--surface", mix(accent, ground, wash - 0.08));
-    root.setProperty("--blush", mix(accent, ground, wash - 0.16));
-    root.setProperty("--line", mix(accent, ground, 0.55));
-    root.setProperty("--dim", mix(ink, ground, 0.42));
+    // Only the accent-dependent colours that need a contrast check are computed
+    // here; styles/shell/tokens.css derives every surface from --accent and --ink.
+    const root = document.documentElement;
+    root.dataset.theme = state.theme;
+    root.lang = state.locale === "en" ? "en" : "zh-CN";
+    const accent = parseHex(state.accent);
+    const { fill, on } = accentFill(accent);
+    root.style.setProperty("--accent", toCss(accent));
+    root.style.setProperty("--accent-fill", toCss(fill));
+    root.style.setProperty("--accent-on", toCss(on));
+    root.style.setProperty("--accent-text", toCss(accentText(accent, state.theme)));
+    root.style.setProperty("--ink", effectiveInk(state.theme, state.ink));
   }, [state.theme, state.locale, state.accent, state.ink]);
 
   useEffect(() => {
-    const saved = localStorage.getItem("yua-shell-prefs");
-    if (saved) {
-      try {
-        const p = JSON.parse(saved);
-        dispatch({ type: "patch", patch: { theme: p.theme ?? "light", locale: p.locale ?? "zh", accent: typeof p.accent === "string" ? p.accent : "#d4537e", ink: typeof p.ink === "string" ? p.ink : "#2a2440" } });
-      } catch { /* ignore */ }
-    }
-  }, []);
-
-  useEffect(() => {
-    localStorage.setItem("yua-shell-prefs", JSON.stringify({ theme: state.theme, locale: state.locale, accent: state.accent, ink: state.ink }));
+    const { theme, locale, accent, ink } = state;
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ theme, locale, accent, ink }));
+    } catch { /* Preferences remain usable for this run if storage is unavailable. */ }
   }, [state.theme, state.locale, state.accent, state.ink]);
 
   useEffect(() => {

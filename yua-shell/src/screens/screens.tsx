@@ -1,17 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
-  Activity, ArchiveRestore, Check, ChevronRight, Clock, Database, FileTerminal,
-  FolderOpen, FolderOutput, HelpCircle, Library, Lock, MoreHorizontal, RefreshCw, Search,
+  Activity, ArchiveRestore, ArrowUpRight, Check, ChevronRight, Database, FileTerminal,
+  FolderOpen, FolderOutput, HelpCircle, Library, LoaderCircle, Lock, MoreHorizontal, RefreshCw, Search,
   Trash2, Upload, Wrench, X, CloudDownload, Pencil, FlaskConical, Download,
 } from "lucide-react";
 import { fmtInt, fmtPct, midTrunc } from "../lib/format";
+import { DEFAULT_ACCENT_HEX, INK_LIGHT, effectiveInk } from "../lib/color";
 import { targetInteractionBusy } from "../lib/interaction";
 import { localizeText, type Messages } from "../i18n";
 import { ChipFilter, Meter, ModeSeg, NeoToggle, PageFrame, PathLine, StatusWord, reduced } from "../ui/widgets";
 import { DropArt, Ring } from "../ui/desk";
 import { useStore } from "../store";
 import type { ExtensionEntry, ExtractMode } from "../types";
+
+const LOGO = "./brand/ameto.png";
 
 function formatExtensionCount(entry: ExtensionEntry, t: Messages) {
   if (entry.dirCount === 0 && entry.fileCount === 0 && (entry.entryCount ?? 0) > 0) {
@@ -53,21 +56,21 @@ function pipeItems(s: ReturnType<typeof useStore>) {
     const s2 = w.extractReady ? t.generated : !w.staticReady ? t.prereq : extractJob ? live : t.nextStep;
     const s3 = w.restoreRate != null ? fmtPct(w.restoreRate) : restoreJob ? live : t.prereq;
     return [
-      { n: 1 as const, label: t.pipeStatic, ready: w.staticReady, hint: s1, stat: w.staticReady ? t.generated : staticJob ? live : t.waiting, p: w.staticReady ? 1 : 0 },
-      { n: 2 as const, label: t.pipeXp3, ready: w.extractReady, hint: s2, stat: w.extractReady ? midTrunc(w.extractDir, 36) : extractJob ? live : t.waiting, p: w.extractReady ? 1 : 0 },
-      { n: 3 as const, label: t.pipeRestore, ready: w.restoreReady, hint: s3, stat: w.restoreRate != null ? `${fmtPct(w.restoreRate)} · ${fmtInt(w.restoredCount)} / ${fmtInt(w.hashedCount)}` : restoreJob ? live : t.waiting, p: w.restoreRate ?? 0 },
+      { n: 1 as const, label: t.pipeStatic, ready: w.staticReady, hint: s1, stat: w.staticReady ? t.generated : staticJob ? live : t.waiting, p: w.staticReady ? 1 : 0, live: !w.staticReady && staticJob },
+      { n: 2 as const, label: t.pipeXp3, ready: w.extractReady, hint: s2, stat: w.extractReady ? midTrunc(w.extractDir, 36) : extractJob ? live : t.waiting, p: w.extractReady ? 1 : 0, live: !w.extractReady && w.staticReady && extractJob },
+      { n: 3 as const, label: t.pipeRestore, ready: w.restoreReady, hint: s3, stat: w.restoreRate != null ? `${fmtPct(w.restoreRate)} · ${fmtInt(w.restoredCount)} / ${fmtInt(w.hashedCount)}` : restoreJob ? live : t.waiting, p: w.restoreRate ?? 0, live: w.restoreRate == null && restoreJob },
     ];
   }
   if (s.mode === "studio") {
-    return [1, 2, 3].map((n) => ({ n: n as 1 | 2 | 3, label: t.stepStudio.replace("{n}", String(n)), ready: false, hint: t.modeStudioFull, stat: t.prereq, p: 0 }));
+    return [1, 2, 3].map((n) => ({ n: n as 1 | 2 | 3, label: t.stepStudio.replace("{n}", String(n)), ready: false, hint: t.modeStudioFull, stat: t.prereq, p: 0, live: false }));
   }
   const h1 = w.extractReady ? t.generated : extractJob ? live : t.nextStep;
   const h2 = w.hashReady ? `${fmtInt(w.hashDirEntries)} / ${fmtInt(w.hashFileEntries)}` : !w.extractReady ? t.prereq : t.nextStep;
   const h3 = w.restoreRate != null ? fmtPct(w.restoreRate) : restoreJob ? live : t.prereq;
   return [
-    { n: 1 as const, label: t.pipeXp3, ready: w.extractReady, hint: h1, stat: w.extractReady ? midTrunc(w.extractDir, 36) : extractJob ? live : t.waiting, p: w.extractReady ? 1 : 0 },
-    { n: 2 as const, label: t.pipeHash, ready: w.hashReady, hint: h2, stat: w.hashReady ? `${fmtInt(w.hashDirEntries)} / ${fmtInt(w.hashFileEntries)}` : t.waiting, p: w.hashReady ? 1 : 0 },
-    { n: 3 as const, label: t.pipeRestore, ready: w.restoreReady, hint: h3, stat: w.restoreRate != null ? `${fmtPct(w.restoreRate)} · ${fmtInt(w.restoredCount)} / ${fmtInt(w.hashedCount)}` : restoreJob ? live : t.waiting, p: w.restoreRate ?? 0 },
+    { n: 1 as const, label: t.pipeXp3, ready: w.extractReady, hint: h1, stat: w.extractReady ? midTrunc(w.extractDir, 36) : extractJob ? live : t.waiting, p: w.extractReady ? 1 : 0, live: !w.extractReady && extractJob },
+    { n: 2 as const, label: t.pipeHash, ready: w.hashReady, hint: h2, stat: w.hashReady ? `${fmtInt(w.hashDirEntries)} / ${fmtInt(w.hashFileEntries)}` : t.waiting, p: w.hashReady ? 1 : 0, live: false },
+    { n: 3 as const, label: t.pipeRestore, ready: w.restoreReady, hint: h3, stat: w.restoreRate != null ? `${fmtPct(w.restoreRate)} · ${fmtInt(w.restoredCount)} / ${fmtInt(w.hashedCount)}` : restoreJob ? live : t.waiting, p: w.restoreRate ?? 0, live: w.restoreRate == null && restoreJob },
   ];
 }
 
@@ -120,6 +123,7 @@ export function HomeScreen() {
     jobStatus: s.job.status,
     restoreTasks: s.restoreTasks,
   });
+  const jobLive = s.job.status === "running" || s.job.status === "cancelling";
 
   return (
     <>
@@ -146,25 +150,24 @@ export function HomeScreen() {
         >
           {!w.exe ? (
             <>
-              <DropArt />
-              <div className="drop-ico"><Upload size={28} /></div>
+              <div className="drop-ico"><Upload size={24} /></div>
               <h2>{t.dropStrong}</h2>
               <p>{t.dropSub}</p>
             </>
           ) : (
             <>
-              <div style={{ position: "absolute", top: 12, right: 12, display: "flex", gap: 6 }}>
-                <button className="icon-btn" aria-label={t.browse} disabled={interactionBusy} onClick={(e) => { e.stopPropagation(); s.send({ type: "browseExe" }); }}><FolderOpen size={15} /></button>
-                <button className="icon-btn" aria-label={t.clearGame} disabled={interactionBusy} onClick={(e) => { e.stopPropagation(); s.send({ type: "setTarget", path: "" }); }}><X size={15} /></button>
+              <div className="card-actions">
+                <button className="icon-btn" aria-label={t.browse} title={t.browse} disabled={interactionBusy} onClick={(e) => { e.stopPropagation(); s.send({ type: "browseExe" }); }}><FolderOpen size={15} /></button>
+                <button className="icon-btn" aria-label={t.clearGame} title={t.clearGame} disabled={interactionBusy} onClick={(e) => { e.stopPropagation(); s.send({ type: "setTarget", path: "" }); }}><X size={15} /></button>
               </div>
               <div className="file-row">
-                <div className="file-ico"><FileTerminal size={22} /></div>
+                <div className="file-ico"><FileTerminal size={20} /></div>
                 <div className="grow">
-                  <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 4 }}>
-                    <h2>{w.exe.split(/[/\\]/).pop()}</h2>
-                    <span className="badge">{t.loaded}</span>
+                  <div className="file-title">
+                    <h2 title={w.exe}>{w.exe.split(/[/\\]/).pop()}</h2>
+                    <span className="badge good">{t.loaded}</span>
                   </div>
-                  <PathLine path={w.exe} />
+                  <PathLine path={w.exe} max={64} />
                 </div>
               </div>
               <ModeSeg value={s.mode} onChange={setMode} />
@@ -217,69 +220,63 @@ export function HomeScreen() {
         )}
 
         {w.exe && (
-          <div className="stamps">
-            {[
-              { icon: <FolderOutput size={16} />, name: "Extractor", path: w.extractDir, act: () => s.send({ type: "openWorkspace" }) },
-              { icon: <Database size={16} />, name: s.mode === "extension" ? "Static" : "Hash", path: s.mode === "extension" ? w.staticHashDir : w.hashDir, act: () => s.send({ type: s.mode === "extension" ? "openWorkspace" : "openCollectDir" }) },
-              { icon: <ArchiveRestore size={16} />, name: "Restored", path: w.restoreDir, act: () => s.send({ type: "openRestoreDir" }) },
-            ].map((d) => (
-              <div
-                key={d.name}
-                className="stamp"
-                role="button"
-                tabIndex={0}
-                onClick={d.act}
-                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); d.act(); } }}
-              >
-                <i aria-hidden>{d.icon}</i>
-                <span>
-                  <em>{d.name}</em>
-                  <PathLine path={d.path} max={42} />
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {w.exe && (
           <div className="sketch facts">
             <h3>{t.workspace}</h3>
             <dl className="kv">
               <dt>{t.title}</dt><dd>{w.title || w.exe.split(/[/\\]/).pop()?.replace(/\.exe$/i, "")}</dd>
               <dt>{t.publisher}</dt><dd>{w.publisher || s.selectedPublisher || t.unselected}</dd>
-              <dt>{t.workspace}</dt><dd><PathLine path={w.workspace} /></dd>
               <dt>{t.attribution}</dt>
-              <dd>{w.attribution === "passed" ? t.attrPass : w.attribution === "forced" ? t.attrForced : w.attribution === "rejected" ? t.attrReject : t.attrNone}</dd>
+              <dd>
+                <span className={`badge ${w.attribution === "passed" ? "good" : w.attribution === "forced" ? "warn" : w.attribution === "rejected" ? "bad" : ""}`}>
+                  {w.attribution === "passed" ? t.attrPass : w.attribution === "forced" ? t.attrForced : w.attribution === "rejected" ? t.attrReject : t.attrNone}
+                </span>
+              </dd>
+              <dt>{t.workspace}</dt><dd><PathLine path={w.workspace} max={60} /></dd>
             </dl>
+            <div className="stamps">
+              {[
+                { icon: <FolderOutput size={15} />, name: "Extractor", path: w.extractDir, act: () => s.send({ type: "openWorkspace" }) },
+                { icon: <Database size={15} />, name: s.mode === "extension" ? "Static" : "Hash", path: s.mode === "extension" ? w.staticHashDir : w.hashDir, act: () => s.send({ type: s.mode === "extension" ? "openWorkspace" : "openCollectDir" }) },
+                { icon: <ArchiveRestore size={15} />, name: "Restored", path: w.restoreDir, act: () => s.send({ type: "openRestoreDir" }) },
+              ].map((d) => (
+                <div
+                  key={d.name}
+                  className="stamp"
+                  role="button"
+                  tabIndex={0}
+                  onClick={d.act}
+                  onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); d.act(); } }}
+                >
+                  <i aria-hidden>{d.icon}</i>
+                  <span>
+                    <em>{d.name}</em>
+                    <PathLine path={d.path} max={56} />
+                  </span>
+                  <span className="stamp-go" aria-hidden><ArrowUpRight size={14} /></span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>
 
       <aside className="col-side">
-        <div className="next-card" ref={helpRef}>
-          <div className="stripe" />
+        <div className="sketch next-card" data-st={s.job.status} ref={helpRef}>
+          <div className="stripe" aria-hidden />
           <div className="next-top">
-            <button className="help" onClick={() => setHelp((v) => !v)} aria-expanded={help}>
-              <HelpCircle size={14} /> {t.flowHelp}
-            </button>
-            <div className="row">
-              <button className="ghost" onClick={() => s.send({ type: "checkStatus" })} title={t.check} aria-label={t.check}>
-                <Activity size={14} /><span>{t.check}</span>
-              </button>
-              <StatusWord status={s.job.status} />
-            </div>
+            <span className="next-kicker">{jobLive ? t.current : t.nextStep}</span>
+            <StatusWord status={s.job.status} />
           </div>
-          {help && <div className="help-pop">{helpText}</div>}
-          <button className="btn-primary" disabled={next.disabled} aria-busy={s.job.status === "running" || s.job.status === "cancelling"} onClick={next.run}>
+          <button className={`btn-primary${next.cancel ? " is-cancel" : ""}`} disabled={next.disabled} aria-busy={jobLive} onClick={next.run}>
             <span>{next.label}</span>
-            {!next.cancel && <ChevronRight size={20} />}
+            {!next.cancel && <ChevronRight size={18} />}
           </button>
           {s.job.status === "error" && (
-            <p className="note" style={{ color: "var(--bad)", marginTop: 12 }}>{localizeText(s.job.error || s.job.text, s.locale)}</p>
+            <p className="next-error">{localizeText(s.job.error || s.job.text, s.locale)}</p>
           )}
           <div className="next-ring-wrap">
             {(() => {
-              const running = s.job.status === "running" || s.job.status === "cancelling";
+              const running = jobLive;
               if (running && (s.job.kind === "extract" || s.job.kind === "precheck")) {
                 return <Ring value={s.job.progress} label={s.locale === "zh" ? "解包进度" : "Extract"} sub={`${Math.round(s.job.progress * 100)}%`} />;
               }
@@ -298,29 +295,33 @@ export function HomeScreen() {
               return <Ring value={0} label={s.locale === "zh" ? "还原尚未开始" : "Restore not started"} sub={t.notStarted} muted />;
             })()}
           </div>
+          <div className="next-foot">
+            <button className="ghost help" onClick={() => setHelp((v) => !v)} aria-expanded={help}>
+              <HelpCircle size={14} /> {t.flowHelp}
+            </button>
+            <button className="ghost" onClick={() => s.send({ type: "checkStatus" })} title={t.check} aria-label={t.check}>
+              <Activity size={14} /><span>{t.check}</span>
+            </button>
+          </div>
+          {help && <div className="help-pop">{helpText}</div>}
         </div>
-        <div className="spine">
+        <div className="sketch spine">
           <h3>{t.pipeline}</h3>
           <div className="stat-stack">
             {items.map((it, i) => {
               const expanded = open === it.n;
+              const state = it.ready ? "ready" : i === ni ? "next" : "idle";
               return (
                 <div key={it.n}>
-                  <button
-                    className="stat-row"
-                    data-tone={i}
-                    data-state={it.ready ? "ready" : i === ni ? "next" : "idle"}
-                    onClick={() => setOpen(expanded ? 0 : it.n)}
-                    aria-expanded={expanded}
-                  >
-                    <span className="idx">{it.n}</span>
+                  <button className="stat-row" data-state={state} onClick={() => setOpen(expanded ? 0 : it.n)} aria-expanded={expanded}>
+                    <span className="idx">{it.ready ? <Check size={13} strokeWidth={3} /> : it.n}</span>
                     <span>
                       <b title={it.label}>{it.label}</b>
                       <small>{it.hint}</small>
                       {expanded && it.stat !== it.hint && <small className="stat-extra" title={it.stat}>{it.stat}</small>}
                     </span>
                     <span className="spark" aria-hidden>
-                      {it.ready ? <Check size={16} /> : i === ni ? <Clock size={16} /> : <Lock size={16} />}
+                      {it.live ? <LoaderCircle size={14} className="spin" /> : state === "idle" ? <Lock size={13} /> : null}
                     </span>
                   </button>
                 </div>
@@ -328,20 +329,20 @@ export function HomeScreen() {
             })}
           </div>
         </div>
-          <div className="side-dock">
-            <button className="btn dock-btn" onClick={() => s.send({ type: "openWorkspace" })} title={t.openWs} aria-label={t.openWs}>
-              <FolderOpen size={15} /><span>{t.openWs}</span>
-            </button>
-            <button className="btn dock-btn" onClick={async () => {
-              const ok = await s.ask({ title: t.clean, body: t.cleanBody, ok: t.clean, cancel: t.cancel, danger: true });
-              if (ok) s.send({ type: "cleanDirs" });
-            }} title={t.clean} aria-label={t.clean}>
-              <Trash2 size={15} /><span>{t.clean}</span>
-            </button>
-            <button className="btn dock-btn" onClick={() => s.openOverlay("legacy")} title={t.legacyTitle} aria-label={t.legacyTitle}>
-              <Wrench size={15} /><span>{t.legacyShort}</span>
-            </button>
-          </div>
+        <div className="side-dock">
+          <button className="btn dock-btn" onClick={() => s.send({ type: "openWorkspace" })} title={t.openWs} aria-label={t.openWs}>
+            <FolderOpen size={14} /><span>{t.workspace}</span>
+          </button>
+          <button className="btn dock-btn" onClick={async () => {
+            const ok = await s.ask({ title: t.clean, body: t.cleanBody, ok: t.clean, cancel: t.cancel, danger: true });
+            if (ok) s.send({ type: "cleanDirs" });
+          }} title={t.clean} aria-label={t.clean}>
+            <Trash2 size={14} /><span>{t.clean}</span>
+          </button>
+          <button className="btn dock-btn" onClick={() => s.openOverlay("legacy")} title={t.legacyTitle} aria-label={t.legacyTitle}>
+            <Wrench size={14} /><span>{t.legacyShort}</span>
+          </button>
+        </div>
       </aside>
     </>
   );
@@ -353,57 +354,56 @@ export function MakeScreen() {
   const busy = s.job.status === "running" && (s.job.kind === "generate-set" || s.job.kind === "dry-run");
   return (
     <PageFrame>
-      <div className="toolbar">
-        <div>
-          <h1 style={{ margin: 0, fontSize: 22 }}>{t.makeTitle}</h1>
-          <p className="note" style={{ margin: "6px 0 0" }}>{t.makeLead}</p>
-        </div>
-      </div>
       <div className="split-lib">
-        <div className="sketch" style={{ padding: 16 }}>
-          <div className="stack">
-            <button className="btn-primary btn-wide" disabled={busy} onClick={() => s.send({ type: "generateSet" })}>
-              <span>{busy && s.job.kind === "generate-set" ? localizeText(s.job.text, s.locale) : t.generate}</span>
-              <ChevronRight size={18} />
-            </button>
-            {busy && <Meter value={s.job.progress} />}
-            <div className="grid-2">
-              <button className="btn" onClick={() => s.openOverlay("meta")} title={t.editInfo} aria-label={t.editInfo}><Pencil size={14} /><span>{s.locale === "zh" ? "信息" : "Meta"}</span></button>
-              <button className="btn" onClick={() => s.send({ type: "dryRunSet" })} title={t.testSet} aria-label={t.testSet}><FlaskConical size={14} /><span>{s.locale === "zh" ? "测试" : "Test"}</span></button>
-              <button className="btn" onClick={() => s.send({ type: "installSet" })} title={t.install} aria-label={t.install}><Download size={14} /><span>{s.locale === "zh" ? "安装" : "Install"}</span></button>
-              <button className="btn" onClick={() => s.send({ type: "openDraftDir" })} title={t.openDraft} aria-label={t.openDraft}><FolderOpen size={14} /><span>{s.locale === "zh" ? "草稿" : "Draft"}</span></button>
-              <button className="btn" onClick={() => s.send({ type: "openLibraryRoot" })} title={t.openLib} aria-label={t.openLib}><Library size={14} /><span>{s.locale === "zh" ? "打开库" : "Library"}</span></button>
-              <button className="btn" onClick={() => s.send({ type: "pickSourceDir" })} title={t.pickSource} aria-label={t.pickSource}><FolderOutput size={14} /><span>{s.locale === "zh" ? "来源" : "Source"}</span></button>
-              <button className="btn" onClick={() => s.send({ type: "pickTestDir" })} title={t.pickTest} aria-label={t.pickTest}><FolderOutput size={14} /><span>{s.locale === "zh" ? "测试目录" : "Test dir"}</span></button>
-            </div>
+        <div className="sketch make-main">
+          <p className="note">{t.makeLead}</p>
+          <button className="btn-primary btn-wide" disabled={busy} onClick={() => s.send({ type: "generateSet" })}>
+            <span>{busy && s.job.kind === "generate-set" ? localizeText(s.job.text, s.locale) : t.generate}</span>
+            <ChevronRight size={18} />
+          </button>
+          {busy && <Meter value={s.job.progress} />}
+          <div className="grid-2 make-tools">
+            <button className="btn" onClick={() => s.openOverlay("meta")} title={t.editInfo} aria-label={t.editInfo}><Pencil size={14} /><span>{s.locale === "zh" ? "信息" : "Meta"}</span></button>
+            <button className="btn" onClick={() => s.send({ type: "dryRunSet" })} title={t.testSet} aria-label={t.testSet}><FlaskConical size={14} /><span>{s.locale === "zh" ? "测试" : "Test"}</span></button>
+            <button className="btn" onClick={() => s.send({ type: "installSet" })} title={t.install} aria-label={t.install}><Download size={14} /><span>{s.locale === "zh" ? "安装" : "Install"}</span></button>
+            <button className="btn" onClick={() => s.send({ type: "openDraftDir" })} title={t.openDraft} aria-label={t.openDraft}><FolderOpen size={14} /><span>{s.locale === "zh" ? "草稿" : "Draft"}</span></button>
+            <button className="btn" onClick={() => s.send({ type: "openLibraryRoot" })} title={t.openLib} aria-label={t.openLib}><Library size={14} /><span>{s.locale === "zh" ? "打开库" : "Library"}</span></button>
+            <button className="btn" onClick={() => s.send({ type: "pickSourceDir" })} title={t.pickSource} aria-label={t.pickSource}><FolderOutput size={14} /><span>{s.locale === "zh" ? "来源" : "Source"}</span></button>
+            <button className="btn" onClick={() => s.send({ type: "pickTestDir" })} title={t.pickTest} aria-label={t.pickTest}><FolderOutput size={14} /><span>{s.locale === "zh" ? "测试目录" : "Test dir"}</span></button>
           </div>
         </div>
-        <div className="sketch detail" style={{ padding: 16 }}>
-          <h2 style={{ marginTop: 0, fontSize: 14 }}>{t.recent}</h2>
-          <p className="note">{["generate-set", "dry-run"].includes(s.job.kind) || /扩展集|干跑|安装|生成|Generate|Dry|Install/i.test(s.lastAction || "") ? (localizeText(s.lastAction, s.locale) || t.notStarted) : t.notStarted}</p>
-          <h2 style={{ fontSize: 14 }}>{t.testResult}</h2>
-          <p className="note">{localizeText(s.dryRunNote, s.locale) || t.noDry}</p>
-          <dl className="kv" style={{ marginTop: 16 }}>
-            <dt>{t.sourceDir}</dt>
-            <dd style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <PathLine path={s.sourceOverride || s.workspace.restoreDir} fallback={`${t.default}`} />
-              {s.sourceOverride && (
-                <button type="button" className="icon-btn" style={{ width: 22, height: 22 }} title={t.clearGame} aria-label={t.clearGame} onClick={() => s.send({ type: "pickSourceDir", clear: true })}>
-                  <X size={12} />
-                </button>
-              )}
-            </dd>
-            <dt>{t.testDir}</dt>
-            <dd style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <PathLine path={s.testOverride} fallback={t.follow} />
-              {s.testOverride && (
-                <button type="button" className="icon-btn" style={{ width: 22, height: 22 }} title={t.clearGame} aria-label={t.clearGame} onClick={() => s.send({ type: "pickTestDir", clear: true })}>
-                  <X size={12} />
-                </button>
-              )}
-            </dd>
-            <dt>{t.archivePath}</dt><dd><PathLine path={s.workspace.workspace ? `${s.workspace.workspace}\\ExtensionDraft\\rules.int` : null} /></dd>
-          </dl>
+        <div className="sketch detail">
+          <div className="detail-sec">
+            <h2 className="card-h">{t.recent}</h2>
+            <p className="note">{["generate-set", "dry-run"].includes(s.job.kind) || /扩展集|干跑|安装|生成|Generate|Dry|Install/i.test(s.lastAction || "") ? (localizeText(s.lastAction, s.locale) || t.notStarted) : t.notStarted}</p>
+          </div>
+          <div className="detail-sec">
+            <h2 className="card-h">{t.testResult}</h2>
+            <p className="note">{localizeText(s.dryRunNote, s.locale) || t.noDry}</p>
+          </div>
+          <div className="detail-sec">
+            <dl className="kv">
+              <dt>{t.sourceDir}</dt>
+              <dd className="kv-clear">
+                <PathLine path={s.sourceOverride || s.workspace.restoreDir} fallback={`${t.default}`} />
+                {s.sourceOverride && (
+                  <button type="button" className="icon-btn" title={t.clearGame} aria-label={t.clearGame} onClick={() => s.send({ type: "pickSourceDir", clear: true })}>
+                    <X size={12} />
+                  </button>
+                )}
+              </dd>
+              <dt>{t.testDir}</dt>
+              <dd className="kv-clear">
+                <PathLine path={s.testOverride} fallback={t.follow} />
+                {s.testOverride && (
+                  <button type="button" className="icon-btn" title={t.clearGame} aria-label={t.clearGame} onClick={() => s.send({ type: "pickTestDir", clear: true })}>
+                    <X size={12} />
+                  </button>
+                )}
+              </dd>
+              <dt>{t.archivePath}</dt><dd><PathLine path={s.workspace.workspace ? `${s.workspace.workspace}\\ExtensionDraft\\rules.int` : null} /></dd>
+            </dl>
+          </div>
         </div>
       </div>
     </PageFrame>
@@ -451,7 +451,7 @@ export function LibraryScreen() {
   });
   const current = s.library.find((e) => e.publisher === s.selectedPublisher && e.title === s.selectedTitle);
   return (
-    <PageFrame>
+    <PageFrame className="page-lib">
       <div className="toolbar">
         <label className="search grow">
           <Search size={14} />
@@ -484,8 +484,8 @@ export function LibraryScreen() {
           s.send({ type: "selectExtension", publisher: id, title: first?.title ?? null });
         }}
       />
-      <div className="split-lib" style={{ height: "calc(100% - 96px)" }}>
-        <div className="sketch" style={{ overflow: "auto" }}>
+      <div className="split-lib lib-split">
+        <div className="sketch lib-list">
           {!s.library.length && (
             <div className="empty">
               <DropArt />
@@ -516,39 +516,43 @@ export function LibraryScreen() {
             })}
           </ul>
         </div>
-        <div className="sketch detail" style={{ padding: 16, overflow: "auto" }}>
-          <h2 style={{ marginTop: 0, fontSize: 16 }}>{t.libDetail}</h2>
-          {!current && <p className="note">{s.library.length ? t.emptySel : t.emptyLibHint}</p>}
-          {current && (
-            <dl>
-              <dt>{t.publisher}</dt><dd>{current.publisher}</dd>
-              <dt>{t.title}</dt><dd>{current.title}</dd>
-              <dt>{t.labelEntries}</dt>
-              <dd className="num">
-                {current.dirCount === 0 && current.fileCount === 0 && (current.entryCount ?? 0) > 0
-                  ? `${fmtInt(current.entryCount!)} ${t.entriesUnit}`
-                  : `${t.labelDir} ${fmtInt(current.dirCount)} / ${t.labelFile} ${fmtInt(current.fileCount)} / ${t.labelExceptions} ${current.exceptions}`}
-              </dd>
-              <dt>{t.labelArchiveSha}</dt><dd className="path" title={current.archiveSha}>{current.archiveSha}</dd>
-              <dt>{t.labelTargetExe}</dt><dd className="path" title={current.targetSha}>{current.targetSha}</dd>
-              <dt>{t.labelSaltSha}</dt><dd className="path" title={current.saltSha}>{current.saltSha}</dd>
-              <dt>{t.labelGeneratedInstalled}</dt><dd>{current.generatedAt} · {current.installedAt}</dd>
-              <dt>{t.labelSource}</dt><dd>{localizeText(current.source, s.locale)}</dd>
-              <dt>{t.labelPath}</dt><dd><PathLine path={current.path} /></dd>
-            </dl>
-          )}
-          <p className="note" style={{ marginTop: 16 }}>{t.cannotVerify}</p>
-          <h2 ref={checkRef} style={{ fontSize: 14 }}>{t.selfCheck}</h2>
-          {!s.selfCheck.length && <p className="note">{t.selfCheckNever}</p>}
-          {s.selfCheck.map((it) => (
-            <div key={it.id} className="row" style={{ marginTop: 8, alignItems: "flex-start" }}>
-              <span className={`badge ${it.ok ? "good" : "bad"}`}>{it.ok ? t.pass : t.fail}</span>
-              <div>
-                <b>{localizeText(it.title, s.locale)}</b>
-                <div className="note">{localizeText(it.detail, s.locale)}</div>
+        <div className="sketch detail">
+          <div className="detail-sec">
+            <h2 className="card-h">{t.libDetail}</h2>
+            {!current && <p className="note">{s.library.length ? t.emptySel : t.emptyLibHint}</p>}
+            {current && (
+              <dl className="kv">
+                <dt>{t.publisher}</dt><dd>{current.publisher}</dd>
+                <dt>{t.title}</dt><dd>{current.title}</dd>
+                <dt>{t.labelEntries}</dt>
+                <dd className="num">
+                  {current.dirCount === 0 && current.fileCount === 0 && (current.entryCount ?? 0) > 0
+                    ? `${fmtInt(current.entryCount!)} ${t.entriesUnit}`
+                    : `${t.labelDir} ${fmtInt(current.dirCount)} / ${t.labelFile} ${fmtInt(current.fileCount)} / ${t.labelExceptions} ${current.exceptions}`}
+                </dd>
+                <dt>{t.labelArchiveSha}</dt><dd className="path" title={current.archiveSha}>{current.archiveSha}</dd>
+                <dt>{t.labelTargetExe}</dt><dd className="path" title={current.targetSha}>{current.targetSha}</dd>
+                <dt>{t.labelSaltSha}</dt><dd className="path" title={current.saltSha}>{current.saltSha}</dd>
+                <dt>{t.labelGeneratedInstalled}</dt><dd>{current.generatedAt} · {current.installedAt}</dd>
+                <dt>{t.labelSource}</dt><dd>{localizeText(current.source, s.locale)}</dd>
+                <dt>{t.labelPath}</dt><dd><PathLine path={current.path} /></dd>
+              </dl>
+            )}
+            <p className="note">{t.cannotVerify}</p>
+          </div>
+          <div className="detail-sec">
+            <h2 ref={checkRef} className="card-h">{t.selfCheck}</h2>
+            {!s.selfCheck.length && <p className="note">{t.selfCheckNever}</p>}
+            {s.selfCheck.map((it) => (
+              <div key={it.id} className="check-row">
+                <span className={`badge ${it.ok ? "good" : "bad"}`}>{it.ok ? t.pass : t.fail}</span>
+                <div>
+                  <b>{localizeText(it.title, s.locale)}</b>
+                  <div className="note">{localizeText(it.detail, s.locale)}</div>
+                </div>
               </div>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
       </div>
     </PageFrame>
@@ -569,66 +573,81 @@ export function AboutScreen() {
   ];
   return (
     <PageFrame>
-      <h1 style={{ marginTop: 0, fontSize: 22 }}>{t.product} {s.info?.version}</h1>
-      <p className="note">{t.aboutLead}</p>
-      <div className="split-lib" style={{ marginTop: 16, height: "auto" }}>
-        <div className="sketch" style={{ padding: 16 }}>
-          <h2 style={{ marginTop: 0, fontSize: 14 }}>{t.modules}</h2>
+      <section className="sketch about-hero">
+        <img src={LOGO} alt="" width={44} height={44} />
+        <div>
+          <h2>{t.product}{s.info?.version && <span className="badge">v{s.info.version.replace(/^v/i, "")}</span>}</h2>
+          <p className="note">{t.aboutLead}</p>
+        </div>
+      </section>
+      <div className="split-lib about-split">
+        <section className="sketch card-pad">
+          <h2 className="card-h">{t.modules}</h2>
           <div className="about-mods">
             {mods.map(([n, d]) => (
-              <div className="mod" key={n}><b className="mono" style={{ fontFamily: "var(--mono)" }}>{n}</b><span className="note">{d}</span></div>
+              <div className="mod" key={n}><b className="mono" title={n}>{n}</b><span className="note">{d}</span></div>
             ))}
           </div>
-        </div>
-        <div className="sketch" style={{ padding: 16 }}>
-          <h2 style={{ marginTop: 0, fontSize: 14 }}>{t.dirPolicy}</h2>
+        </section>
+        <section className="sketch card-pad">
+          <h2 className="card-h">{t.dirPolicy}</h2>
           <dl className="kv">
             <dt>{t.labelToolDir}</dt><dd><PathLine path={s.info?.loaderDir} /></dd>
             <dt>{t.labelLogDir}</dt><dd><PathLine path={s.info?.logDir} /></dd>
             <dt>{t.labelModuleDir}</dt><dd><PathLine path={s.info?.moduleDir} /></dd>
             <dt>{t.labelLibRoot}</dt><dd><PathLine path={s.info?.libraryRoot} /></dd>
           </dl>
-          <h2 style={{ fontSize: 14 }}>{t.fingerprint}</h2>
+          <h2 className="card-h">{t.fingerprint}</h2>
           <dl className="kv">
             <dt>{t.labelProgramFile}</dt><dd>{f?.fileName}</dd>
             <dt>{t.labelFileSize}</dt><dd className="num">{f ? `${fmtInt(f.size)} ${t.bytesUnit}` : "—"}</dd>
             <dt>{t.labelModified}</dt><dd>{f?.modified}</dd>
             <dt>SHA-256</dt><dd className="path" title={f?.sha256}>{f ? `${f.sha256.slice(0, 16)}…` : "—"}</dd>
           </dl>
-        </div>
+        </section>
       </div>
-      <div className="sketch" style={{ padding: 16, marginTop: 16 }}>
-        <h2 style={{ marginTop: 0, fontSize: 14 }}>{t.disclaimer}</h2>
+      <section className="sketch card-pad stack">
+        <h2 className="card-h">{t.disclaimer}</h2>
         <p className="note">{t.disclaimerBody}</p>
-      </div>
+      </section>
     </PageFrame>
   );
 }
 
 export function SettingsScreen() {
   const s = useStore();
+  const zh = s.locale === "zh";
+  const accentId = useId();
+  const inkId = useId();
+  const ink = effectiveInk(s.theme, s.ink);
+  // Ink is "auto" (follows the theme) until the user picks a colour of their own.
+  const customInk = ink !== effectiveInk(s.theme, INK_LIGHT);
+  const customAccent = s.accent.trim().toLowerCase() !== DEFAULT_ACCENT_HEX;
+  const resetLabel = zh ? "恢复默认" : "Reset";
   return (
-    <div className="stack" style={{ gap: 16 }}>
+    <div className="settings">
       <p className="note">{s.t.settingsLead}</p>
-      <div>
-        <div className="note" style={{ marginBottom: 8 }}>{s.t.theme}</div>
-        <NeoToggle checked={s.theme === "dark"} onChange={(on) => {
-          const theme = on ? "dark" : "light";
-          const stock = s.ink === "#2a2440" || s.ink === "#ece6f2";
-          s.set({ theme, ink: stock ? (theme === "dark" ? "#ece6f2" : "#2a2440") : s.ink });
-        }} label={s.t.darkMode} />
-        <label className="row" style={{ marginTop: 12, alignItems: "center", gap: 10 }}>
-          <input type="color" aria-label={s.locale === "zh" ? "强调色" : "Accent"} value={s.accent} onChange={(e) => s.set({ accent: e.target.value })} />
-          <span className="note">{s.locale === "zh" ? "强调色（背景跟着变）" : "Accent (background follows)"}</span>
-        </label>
-        <label className="row" style={{ marginTop: 12, alignItems: "center", gap: 10 }}>
-          <input type="color" aria-label={s.locale === "zh" ? "正文颜色" : "Text"} value={s.ink} onChange={(e) => s.set({ ink: e.target.value })} />
-          <span className="note">{s.locale === "zh" ? "正文颜色" : "Text"}</span>
-        </label>
+      <h3 className="set-h">{s.t.theme}</h3>
+      <div className="set-card">
+        <NeoToggle checked={s.theme === "dark"} onChange={(on) => s.set({ theme: on ? "dark" : "light" })} label={s.t.darkMode} />
+        <div className="set-row">
+          <label htmlFor={accentId}>{zh ? "强调色" : "Accent"}</label>
+          <span className="row">
+            {customAccent && <button type="button" className="ghost" onClick={() => s.set({ accent: DEFAULT_ACCENT_HEX })}>{resetLabel}</button>}
+            <input id={accentId} type="color" value={s.accent} onChange={(e) => s.set({ accent: e.target.value })} />
+          </span>
+        </div>
+        <div className="set-row">
+          <label htmlFor={inkId}>{zh ? "正文颜色" : "Text"}</label>
+          <span className="row">
+            {customInk && <button type="button" className="ghost" onClick={() => s.set({ ink: INK_LIGHT })}>{resetLabel}</button>}
+            <input id={inkId} type="color" value={ink} onChange={(e) => s.set({ ink: e.target.value })} />
+          </span>
+        </div>
       </div>
-      <div>
-        <div className="note" style={{ marginBottom: 8 }}>{s.t.lang}</div>
-        <div className="row">
+      <h3 className="set-h">{s.t.lang}</h3>
+      <div className="set-card">
+        <div className="set-row chips-row">
           <button className="chip" aria-pressed={s.locale === "zh"} onClick={() => s.set({ locale: "zh" })}>中文</button>
           <button className="chip" aria-pressed={s.locale === "en"} onClick={() => s.set({ locale: "en" })}>English</button>
         </div>

@@ -59,18 +59,19 @@ export function greeting(locale: "zh" | "en", hour = new Date().getHours()) {
 
 export function Ring({ value, label, sub, muted }: { value: number; label: string; sub?: string; muted?: boolean }) {
   const p = Math.max(0, Math.min(1, value));
-  const r = 36;
+  const r = 40;
   const c = 2 * Math.PI * r;
-  const dash = `${c * p} ${c}`;
   return (
     <div className="ring" data-muted={muted ? "true" : "false"} role="img" aria-label={`${label} ${Math.round(p * 100)}%`}>
       <div className="ring-well">
-        <svg width="96" height="96" viewBox="0 0 96 96">
-          <circle cx="48" cy="48" r={r} fill="none" stroke="color-mix(in srgb, var(--line) 70%, transparent)" strokeWidth="8" />
-          <circle
-            cx="48" cy="48" r={r} fill="none" stroke="var(--hibiscus)" strokeWidth="8"
-            strokeLinecap="round" strokeDasharray={dash} transform="rotate(-90 48 48)"
-          />
+        <svg viewBox="0 0 96 96" aria-hidden>
+          <circle className="ring-track" cx="48" cy="48" r={r} fill="none" strokeWidth="7" />
+          {p > 0 && !muted && (
+            <circle
+              className="ring-bar" cx="48" cy="48" r={r} fill="none" strokeWidth="7"
+              strokeLinecap="round" strokeDasharray={`${c * p} ${c}`} transform="rotate(-90 48 48)"
+            />
+          )}
         </svg>
         <span className="ring-disc num">{Math.round(p * 100)}%</span>
       </div>
@@ -82,15 +83,18 @@ export function Ring({ value, label, sub, muted }: { value: number; label: strin
   );
 }
 
+/** Empty-library illustration: a stacked set card with an "add" badge, drawn in currentColor + accent. */
 export function DropArt() {
   return (
-    <svg className="drop-art" viewBox="0 0 160 88" aria-hidden width="160" height="88">
-      <rect x="18" y="28" width="52" height="44" rx="8" fill="#f3d5e2" stroke="#e94b86" strokeWidth="2" strokeDasharray="5 4" />
-      <path d="M34 28 v-8 h20 v8" fill="none" stroke="#e94b86" strokeWidth="2" />
-      <rect x="86" y="22" width="56" height="50" rx="8" fill="#e8e0ff" stroke="#5b46c9" strokeWidth="2" />
-      <path d="M98 38 h32 M98 48 h24 M98 58 h18" stroke="#5b46c9" strokeWidth="3" strokeLinecap="round" />
-      <path d="M72 48 h10" stroke="#2a2440" strokeWidth="2" strokeLinecap="round" />
-      <path d="M78 42 l8 6 -8 6" fill="none" stroke="#2a2440" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    <svg
+      className="drop-art" viewBox="0 0 120 84" width="120" height="84" aria-hidden
+      fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"
+    >
+      <rect x="20" y="14" width="62" height="44" rx="7" opacity="0.45" />
+      <rect x="32" y="24" width="66" height="48" rx="8" fill="var(--panel)" />
+      <path d="M44 40h30M44 50h20M44 60h12" opacity="0.6" />
+      <circle cx="96" cy="26" r="10" fill="var(--accent-soft)" stroke="var(--accent)" />
+      <path d="M96 21.5v9M91.5 26h9" stroke="var(--accent)" />
     </svg>
   );
 }

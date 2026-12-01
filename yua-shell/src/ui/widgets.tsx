@@ -135,9 +135,9 @@ export function ChipFilter({
   );
 }
 
-export function PageFrame({ children }: { children: ReactNode }) {
+export function PageFrame({ children, className }: { children: ReactNode; className?: string }) {
   return (
-    <motion.div className="page page-enter" initial={reduced() ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.18 }}>
+    <motion.div className={`page${className ? ` ${className}` : ""}`} initial={reduced() ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.18 }}>
       {children}
     </motion.div>
   );
@@ -154,7 +154,6 @@ export function PetalBurst({ fire }: { fire: number }) {
           className="petal"
           style={{
             left: `${6 + (i * 3.3) % 88}%`,
-            background: i % 3 === 0 ? "#e94b86" : i % 3 === 1 ? "#f0c0d0" : "#ffd5e0",
             animationDuration: `${1.6 + (i % 5) * 0.18}s`,
             animationDelay: `${(i % 8) * 0.04}s`,
             ["--dx" as string]: `${(i % 2 ? 1 : -1) * (20 + (i * 13) % 60)}px`,

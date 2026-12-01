@@ -1,0 +1,35 @@
+/* The host window is 1180×840 by default and can shrink to 960×640. */
+@media (max-width: 1120px) {
+  .col-side { flex-basis: 304px; }
+  .title-right > .ghost { min-width: 0; }
+  .ghost-label { display: none; }
+  .restore-top { grid-template-columns: minmax(0, 1fr) 220px; }
+}
+
+@media (max-width: 1000px) {
+  .greet { padding-right: 18px; padding-left: 18px; }
+  .col-main { padding-left: 18px; }
+  .col-side { flex-basis: 288px; padding-right: 18px; }
+  .page { padding-right: 18px; padding-left: 18px; }
+  .nav-btn { padding: 0 9px; }
+  .picker-h .search { width: 200px; }
+  .stamp > span:nth-child(2) { grid-template-columns: 68px minmax(0, 1fr); }
+}
+
+@media (max-height: 720px) {
+  .greet { padding-top: 10px; padding-bottom: 10px; }
+  .greet h1 { font-size: 18px; }
+  .drop-stage.empty { min-height: 200px; }
+  .title-list { max-height: 180px; }
+  .col-side { gap: 8px; padding-bottom: 12px; }
+  .next-card { padding: 12px; }
+  .next-top { margin-bottom: 8px; }
+  .next-card .btn-primary { height: 38px; }
+  .next-ring-wrap { margin-top: 10px; padding-top: 10px; }
+  .next-ring-wrap .ring-well { width: 48px; height: 48px; }
+  .next-foot { margin-top: 8px; }
+  .spine { padding-top: 10px; padding-bottom: 6px; }
+  .stat-row { padding-block: 6px; }
+  .stat-stack > div:not(:last-child)::after { top: 33px; }
+  .restore-split { height: 260px; }
+}

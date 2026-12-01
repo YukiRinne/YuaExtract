@@ -1,0 +1,99 @@
+/*
+ * Design tokens for the YuaExtract shell.
+ *
+ * At runtime store.tsx writes five properties inline on <html> from the user's
+ * preferences: --accent, --accent-fill, --accent-on, --accent-text and --ink.
+ * (The fill/on/text trio is contrast-checked in JS, which CSS cannot do.)
+ * Everything else is derived here. Surfaces stay near-neutral and pick up only a
+ * faint tint of the accent. The values below are the fallbacks used by the bridge
+ * diagnostic, which renders without the store.
+ */
+:root {
+  --accent: #d4537e;
+  --accent-fill: #c34c74;
+  --accent-on: #ffffff;
+  --accent-text: #be4b71;
+  --ink: #1f1d23;
+
+  --base-bg: #f4f3f1;
+  --base-panel: #ffffff;
+  --base-sunken: #eeece9;
+  --base-line: #e4e1dd;
+  --base-line-2: #d3cfc9;
+  --console: #fbfaf9;
+
+  --good: #1d8556;
+  --warn: #9e5d00;
+  --bad: #c4314b;
+  --bad-fill: #c4314b;
+
+  --shadow-1: 0 1px 2px rgb(28 22 30 / 0.05);
+  --shadow-2: 0 8px 20px rgb(28 22 30 / 0.09), 0 1px 3px rgb(28 22 30 / 0.06);
+  --shadow-3: 0 28px 72px rgb(28 22 30 / 0.22), 0 8px 20px rgb(28 22 30 / 0.08);
+  --raise: 0 1px 2px rgb(28 22 30 / 0.08), 0 0 0 1px var(--line);
+  --scrim: rgb(24 20 28 / 0.3);
+
+  /* Derived. These resolve against the <html> element's own values, so the dark
+     block below only has to swap the base colours. */
+  --bg: color-mix(in srgb, var(--accent) 3%, var(--base-bg));
+  --panel: color-mix(in srgb, var(--accent) 1%, var(--base-panel));
+  --sunken: color-mix(in srgb, var(--accent) 3%, var(--base-sunken));
+  --line: color-mix(in srgb, var(--accent) 5%, var(--base-line));
+  --line-2: color-mix(in srgb, var(--accent) 6%, var(--base-line-2));
+  --field: var(--panel);
+  --dim: color-mix(in srgb, var(--ink) 72%, var(--base-panel));
+  --faint: color-mix(in srgb, var(--ink) 62%, var(--base-panel));
+  --hover: color-mix(in srgb, var(--ink) 5%, transparent);
+  --press: color-mix(in srgb, var(--ink) 9%, transparent);
+  --track: color-mix(in srgb, var(--ink) 9%, transparent);
+  --track-strong: color-mix(in srgb, var(--ink) 20%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 9%, var(--panel));
+  --accent-soft-2: color-mix(in srgb, var(--accent) 18%, var(--panel));
+  --accent-line: color-mix(in srgb, var(--accent) 42%, var(--panel));
+  --focus: color-mix(in srgb, var(--accent) 28%, transparent);
+  --good-soft: color-mix(in srgb, var(--good) 11%, var(--panel));
+  --warn-soft: color-mix(in srgb, var(--warn) 12%, var(--panel));
+  --bad-soft: color-mix(in srgb, var(--bad) 10%, var(--panel));
+
+  --font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei",
+    "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI",
+    "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --mono: "Cascadia Mono", "Cascadia Code", Consolas, "Microsoft YaHei UI", ui-monospace, monospace;
+
+  --r-card: 10px;
+  --r-ctl: 7px;
+  --r-sm: 6px;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+html[data-theme="dark"] {
+  --accent-text: #d65c84;
+  --ink: #ebeaee;
+
+  --base-bg: #141316;
+  --base-panel: #1c1b1f;
+  --base-sunken: #111013;
+  --base-line: #2c2a30;
+  --base-line-2: #3b3940;
+  --console: #161518;
+
+  --good: #4cbd88;
+  --warn: #e0a24a;
+  --bad: #f07087;
+  --bad-fill: #c73a53;
+
+  --shadow-1: 0 1px 2px rgb(0 0 0 / 0.28);
+  --shadow-2: 0 10px 24px rgb(0 0 0 / 0.38), 0 1px 3px rgb(0 0 0 / 0.3);
+  --shadow-3: 0 30px 80px rgb(0 0 0 / 0.55), 0 8px 24px rgb(0 0 0 / 0.35);
+  --raise: 0 1px 2px rgb(0 0 0 / 0.35), 0 0 0 1px var(--line-2);
+  --scrim: rgb(0 0 0 / 0.5);
+
+  --field: color-mix(in srgb, black 20%, var(--panel));
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  --accent-soft-2: color-mix(in srgb, var(--accent) 24%, var(--panel));
+  --accent-line: color-mix(in srgb, var(--accent) 48%, var(--panel));
+  --good-soft: color-mix(in srgb, var(--good) 14%, var(--panel));
+  --warn-soft: color-mix(in srgb, var(--warn) 14%, var(--panel));
+  --bad-soft: color-mix(in srgb, var(--bad) 13%, var(--panel));
+}
