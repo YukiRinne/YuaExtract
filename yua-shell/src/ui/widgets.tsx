@@ -82,7 +82,7 @@ export function ModeSeg({ value, onChange }: { value: ExtractMode; onChange: (m:
           role="radio"
           aria-checked={value === m.id}
           aria-pressed={value === m.id}
-          disabled={m.disabled}
+          disabled={s.interactionBusy || m.disabled}
           title={m.disabled ? s.t.studioSoon : undefined}
           onClick={() => { if (!m.disabled) onChange(m.id); }}
         >
@@ -106,10 +106,12 @@ export function Meter({ value, good }: { value: number; good?: boolean }) {
 export function ChipFilter({
   items,
   selected,
+  disabled,
   onSelect,
 }: {
   items: { id: string; label: string; count?: number }[];
   selected: string | null;
+  disabled: boolean;
   onSelect: (id: string | null) => void;
 }) {
   return (
@@ -121,6 +123,7 @@ export function ChipFilter({
             key={it.id}
             className="chip"
             role="option"
+            disabled={disabled}
             aria-selected={selected === it.id}
             aria-pressed={selected === it.id}
             onClick={() => onSelect(selected === it.id ? null : it.id)}

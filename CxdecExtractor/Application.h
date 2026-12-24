@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include <atomic>
 #include <string>
 #include "ExtractCore.h"
 namespace Engine
@@ -22,7 +23,8 @@ namespace Engine
 		std::wstring mModuleDirectoryPath;	//dll目录
 		std::wstring mCurrentDirectoryPath;	//游戏当前目录
 		ExtractCore* mExtractor;			//解包器
-		bool mTVPExporterInitialized;		//插件初始化成功标志
+		enum : unsigned int { ImportReady = 1u, CoreReady = 2u };
+		std::atomic<unsigned int> mBatchReadyFlags{0};
 
 	public:
 
@@ -37,6 +39,8 @@ namespace Engine
 		// 获取插件是否初始化完毕
 		// 返回 True已初始化 False未初始化
 		bool IsTVPEngineInitialize();
+		void MarkExtractorReady();
+		bool IsBatchExtractorReady() const;
 
 		// 获取解包器
 		ExtractCore* GetExtractor();

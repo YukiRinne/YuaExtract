@@ -116,6 +116,19 @@
 }
 .restore-hero .ring-well { width: 72px; height: 72px; }
 .restore-hero .ring-disc { font-size: 15px; }
+.restore-error { display: grid; gap: 6px; margin-top: 16px; }
+.restore-error-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.restore-error-head .section-h { margin: 0; }
+.restore-error textarea {
+  width: 100%;
+  min-height: 6em;
+  resize: vertical;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+  font-family: var(--mono);
+}
 .restore-split { height: 330px; margin-top: 16px; }
 .restore-split > div { display: flex; flex-direction: column; min-height: 0; }
 .restore-split .pack-list, .restore-split .log-list { flex: 1; min-height: 0; }
@@ -173,6 +186,9 @@
 .dialog .drop-stage.empty .drop-ico { width: 36px; height: 36px; }
 .dialog .drop-stage.empty h2 { font-size: 13.5px; font-weight: 500; color: var(--dim); }
 .batch-list, .legacy-actions, .legacy-progress { margin-top: 12px; }
+.batch-drop { width: 100%; }
+.batch-drop[aria-disabled="true"] { opacity: 0.6; }
+.batch-drop strong { font-size: 15px; font-weight: 600; }
 
 /* Online updates */
 .endpoint-row { display: flex; align-items: flex-end; gap: 8px; }

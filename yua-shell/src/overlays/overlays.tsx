@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, FileArchive, FileQuestion, FolderOpen, HelpCircle, Plus, RotateCcw, Settings2, Sparkles, Square, Trash2, X } from "lucide-react";
 import { fmtDur, fmtInt, fmtPct, fmtTime, midTrunc } from "../lib/format";
+import { isBatchActive, isBatchBusy } from "../lib/interaction";
 import { VirtualList } from "../lib/virtualList";
 import { Meter, PathLine, PetalBurst } from "../ui/widgets";
 import { Ring } from "../ui/desk";
@@ -94,7 +95,26 @@ function RestoreOverlay() {
     }
   }, [s.workspace.restoreDir, running]);
   const done = s.job.kind === "restore" && s.job.status === "success" && !s.restoreTasks.some((x) => x.status === "running" || x.status === "mining" || x.status === "queued");
-  const failed = s.job.kind === "restore" && s.job.status === "error";
+  const failed = !!s.restoreError || (s.job.kind === "restore" && s.job.status === "error");
+  const errorText = useRef<HTMLTextAreaElement>(null);
+  const copyError = async () => {
+    if (!s.restoreError) return;
+    try {
+      await navigator.clipboard.writeText(s.restoreError);
+    } catch {
+      const field = errorText.current;
+      if (!field) return;
+      field.focus();
+      field.select();
+      let copied = false;
+      try { copied = document.execCommand("copy"); } catch { /* Leave the text selected. */ }
+      if (!copied) {
+        s.notify(t.restoreErrorCopyFailed, undefined, "warn");
+        return;
+      }
+    }
+    s.notify(t.restoreErrorCopied);
+  };
   const [burst, setBurst] = useState(0);
   const [optHelp, setOptHelp] = useState(false);
   useEffect(() => {
@@ -163,13 +183,22 @@ function RestoreOverlay() {
             <Ring
               value={overall}
               label={t.result}
-              sub={failed ? localizeText(s.job.error || s.job.text, s.locale) : done && s.restoreStats.finalRate != null
+              sub={failed ? t.failed : done && s.restoreStats.finalRate != null
                 ? `${fmtPct(s.restoreStats.finalRate)} · ${fmtInt(s.restoreStats.restored)} / ${fmtInt(s.restoreStats.hashed)}`
                 : `${fmtInt(Math.max(processed, s.restoreStats.done))} / ${fmtInt(total || s.restoreStats.total)}`}
             />
             {s.mining && <p className="note">{localizeText(s.mining, s.locale)}</p>}
           </div>
         </div>
+        {s.restoreError && (
+          <section className="restore-error" aria-labelledby="restore-error-title">
+            <div className="restore-error-head">
+              <h2 className="section-h" id="restore-error-title">{t.restoreErrorDetails}</h2>
+              <button type="button" className="btn compact-btn" onClick={() => void copyError()}>{t.restoreErrorCopy}</button>
+            </div>
+            <textarea ref={errorText} className="field" aria-labelledby="restore-error-title" readOnly rows={4} value={s.restoreError} />
+          </section>
+        )}
         <div className="split-lib restore-split">
           <div>
             <h2 className="section-h">{t.taskOverview}</h2>
@@ -218,6 +247,7 @@ function statusLabel(t: ReturnType<typeof useStore>["t"], st: string) {
   if (st === "running") return t.running;
   if (st === "done") return t.done;
   if (st === "failed") return t.failed;
+  if (st === "cancelled") return t.batchCancelled;
   if (st === "mining") return t.mining;
   return st;
 }
@@ -281,70 +311,82 @@ function CollectOverlay() {
 function BatchOverlay() {
   const s = useStore();
   const t = s.t;
-  const [out, setOut] = useState(s.workspace.extractDir || "Extractor_Output");
-  const [threads, setThreads] = useState(4);
   const [hot, setHot] = useState(false);
-  useEffect(() => {
-    if (s.workspace.extractDir) setOut(s.workspace.extractDir);
-  }, [s.workspace.extractDir]);
-  const running = s.job.kind === "extract" && s.job.status === "running" && s.overlays.batch;
-  const addFiles = (names: string[]) => s.send({ type: "enqueueXp3", names });
+  const { error, outputDir, state, stats, tasks } = s.batch;
+  const batchBusy = isBatchBusy(s.batch);
+  const canCancel = batchBusy && isBatchActive(state);
+  const busy = s.interactionBusy;
+  const canStart = !busy && tasks.length > 0;
+  const batchStatus = {
+    idle: t.idle,
+    preparing: t.batchPreparing,
+    running: t.running,
+    cancelling: t.cancelling,
+    completed: t.done,
+    failed: t.failed,
+    cancelled: t.batchCancelled,
+    interrupted: t.batchInterrupted,
+  }[state];
   return (
     <Frame
       id="batch"
       title={t.batchTitle}
       footer={
         <>
-          <span className="note num">{t.statTotal} {fmtInt(s.batchStats.total)} · {t.statRunning} {fmtInt(s.batchStats.running)} · {t.statDone} {fmtInt(s.batchStats.done)} · {t.statFailed} {fmtInt(s.batchStats.failed)}</span>
+          <span className="note num">{t.statTotal} {fmtInt(stats.total)} · {t.statRunning} {fmtInt(stats.running)} · {t.statDone} {fmtInt(stats.done)} · {t.statFailed} {fmtInt(stats.failed)}</span>
           <div className="row">
-            {running ? (
-              <button className="btn-danger" onClick={() => s.send({ type: "stopBatch" })}>{t.cancel}</button>
+            {canCancel ? (
+              <button className="btn-danger" disabled={state === "cancelling"} onClick={() => s.send({ type: "stopBatch" })}>{state === "cancelling" ? t.cancelling : t.cancel}</button>
             ) : (
-              <button className="btn-primary" onClick={() => s.send({ type: "startBatch", outputDir: out, threads })}>{t.start}</button>
+              <button className="btn-primary" disabled={!canStart} onClick={() => s.send({ type: "startBatch", outputDir: s.batchOutputOverride.trim() })}>{t.start}</button>
             )}
             <button className="btn" onClick={() => s.openOverlay("batch", false)}>{t.back}</button>
           </div>
         </>
       }
     >
-      <div
-        className="sketch drop-stage empty"
+      <button
+        type="button"
+        className="sketch drop-stage empty batch-drop"
         data-hot={hot}
-        onDragOver={(e) => { e.preventDefault(); setHot(true); }}
-        onDragLeave={() => setHot(false)}
+        aria-disabled={busy}
+        onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); if (!busy) setHot(true); }}
+        onDragLeave={(e) => { e.stopPropagation(); setHot(false); }}
         onDrop={(e) => {
           e.preventDefault();
+          e.stopPropagation();
           setHot(false);
-          const names = [...e.dataTransfer.files]
-            .map((f) => (f as File & { path?: string }).path || f.name)
-            .filter((n) => n.toLowerCase().endsWith(".xp3"));
-          if (names.length) addFiles(names);
+          s.set({ dropping: false });
+          if (busy) return;
+          const files = [...e.dataTransfer.files].filter((file) => /\.xp3$/i.test(file.name));
+          if (files.length) s.send({ type: "enqueueXp3", names: files.map((file) => file.name), fromDrop: true }, files);
         }}
-        onClick={() => addFiles(window.__YUA_MOCK__ ? ["data.xp3", "patch.xp3", "voice.xp3"] : [])}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.currentTarget.click(); } }}
+        onClick={() => { if (!busy) s.send({ type: "enqueueXp3", names: [] }); }}
       >
         <span className="drop-ico" aria-hidden><FileArchive size={18} /></span>
-        <h2>{t.dropXp3}</h2>
-      </div>
+        <strong>{t.dropXp3}</strong>
+      </button>
       <div className="field-row">
-        <label className="grow">{t.output}<input className="field" value={out} onChange={(e) => setOut(e.target.value)} /></label>
-        <label className="threads">{t.threads}<input className="field" type="number" min={1} max={32} value={threads} onChange={(e) => setThreads(Math.max(1, Math.min(32, Number(e.target.value) || 1)))} /></label>
+        <label className="grow">{t.output}<input className="field" value={s.batchOutputOverride} placeholder={s.workspace.extractDir || "Extractor_Output"} disabled={batchBusy} onChange={(e) => s.set({ batchOutputOverride: e.target.value })} /></label>
       </div>
+      <p className="note">{t.batchOutputHint}</p>
+      <p className="note">{t.batchSingleThread}</p>
+      {!s.workspace.exe && <p className="note">{t.batchNeedsTarget}</p>}
+      <p className="note" role="status">{batchStatus}{error && ` · ${localizeText(error, s.locale)}`}</p>
+      {outputDir && <p className="note">{t.batchOutputUsed} <PathLine path={outputDir} /></p>}
       <div className="pack-list batch-list">
-        {s.batchTasks.map((task) => (
+        {tasks.map((task) => (
           <div key={task.id} className="pack-row" data-status={task.status}>
             <span className="pack-ico" aria-hidden><FileArchive size={15} /></span>
             <div>
               <b title={task.file}>{task.file}</b>
-              <small title={task.detail}>{statusLabel(t, task.status)} · {task.detail} · {task.size}</small>
+              <small title={task.detail}>{[statusLabel(t, task.status), localizeText(task.detail, s.locale), task.size].filter(Boolean).join(" · ")}</small>
               <Meter value={task.progress} good={task.status === "done"} />
             </div>
             <span className="num">{Math.round(task.progress * 100)}%</span>
           </div>
         ))}
-        {!s.batchTasks.length && <p className="note">{t.noXp3}</p>}
+        {!tasks.length && <p className="note">{t.noXp3}</p>}
       </div>
     </Frame>
   );
@@ -591,7 +633,10 @@ function MetaOverlay() {
           <span />
           <div className="row">
             <button className="btn" onClick={() => s.openOverlay("meta", false)}>{t.cancel}</button>
-            <button className="btn-primary" onClick={() => { s.set({ draftMeta: meta }); s.send({ type: "saveMeta", meta }); s.openOverlay("meta", false); }}>{t.ok}</button>
+            <button className="btn-primary" disabled={s.interactionBusy} onClick={() => {
+              s.send({ type: "saveMeta", meta });
+              s.openOverlay("meta", false);
+            }}>{t.ok}</button>
           </div>
         </>
       }
@@ -666,6 +711,7 @@ function Palette() {
       { id: "settings", label: s.t.settings, run: () => { s.set({ palette: false }); s.openOverlay("settings"); } },
       { id: "browse", label: s.t.browse, run: () => { s.send({ type: "browseExe" }); s.set({ palette: false }); } },
       { id: "s1", label: s.locale === "zh" ? "解包 XP3" : "Extract XP3", run: () => { s.send({ type: "runStep", step: 1 }); s.set({ palette: false }); } },
+      { id: "batch", label: s.t.batchShort, run: () => { s.set({ palette: false }); s.openOverlay("batch"); } },
       { id: "s2", label: s.locale === "zh" ? "收集 Hash" : "Collect hashes", run: () => { s.send({ type: "runStep", step: 2 }); s.set({ palette: false }); } },
       { id: "s3", label: s.locale === "zh" ? "还原资源名" : "Restore names", run: () => { s.send({ type: "runStep", step: 3 }); s.set({ palette: false }); } },
       { id: "meta", label: s.t.editInfo, run: () => { s.set({ palette: false }); s.openOverlay("meta"); } },

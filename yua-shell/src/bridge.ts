@@ -1,4 +1,4 @@
-import type { HostEvent, HostRequest } from "./types";
+import type { DownloadSource, HostEvent, HostRequest } from "./types";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -13,7 +13,7 @@ export type HostBridgeMode = "webview2" | "mock" | "unavailable";
 export interface HostBridge {
   available: boolean;
   mode: HostBridgeMode;
-  post(msg: HostRequest): void;
+  post(msg: HostRequest, files?: File[]): void;
   subscribe(fn: (ev: HostEvent) => void): () => void;
 }
 
@@ -28,36 +28,55 @@ declare global {
 
 interface WebView2 {
   postMessage: (data: unknown) => void;
+  postMessageWithAdditionalObjects?: (data: unknown, additionalObjects: File[]) => void;
   addEventListener: (type: "message", fn: (ev: { data: unknown }) => void) => void;
   removeEventListener: (type: "message", fn: (ev: { data: unknown }) => void) => void;
 }
 
-const EVENT_TYPES: ReadonlySet<string> = new Set<HostEvent["type"]>([
-  "hello",
-  "workspace",
-  "library",
-  "remoteIndex",
-  "job",
-  "log",
-  "toast",
-  "restoreTasks",
-  "collect",
-  "batch",
-  "selfCheck",
-  "notes",
-  "picked",
-  "overlayHint",
-  "hostConfirm",
-  "uiSync",
-]);
+const EVENT_TYPES: Record<HostEvent["type"], true> = {
+  hello: true,
+  workspace: true,
+  library: true,
+  remoteIndex: true,
+  downloadSources: true,
+  job: true,
+  log: true,
+  toast: true,
+  restoreTasks: true,
+  collect: true,
+  batch: true,
+  selfCheck: true,
+  notes: true,
+  picked: true,
+  overlayHint: true,
+  hostConfirm: true,
+  uiSync: true,
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isDownloadSources(value: unknown): value is DownloadSource[] {
+  if (!Array.isArray(value)) return false;
+  for (const item of value as unknown[]) {
+    if (!isRecord(item) || typeof item.name !== "string" ||
+        typeof item.prefix !== "string" || typeof item.enabled !== "boolean") return false;
+  }
+  return true;
+}
 
 function parseEvent(data: unknown): HostEvent | null {
   try {
     const raw: unknown = typeof data === "string" ? JSON.parse(data) : data;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-    const type = (raw as { type?: unknown }).type;
-    if (typeof type !== "string" || !EVENT_TYPES.has(type)) return null;
-    return raw as HostEvent;
+    if (!isRecord(raw)) return null;
+    const { type } = raw;
+    if (typeof type !== "string" || !Object.prototype.hasOwnProperty.call(EVENT_TYPES, type)) return null;
+    if (type === "uiSync" && !isRecord(raw.patch)) return null;
+    if (type === "downloadSources" && (!isDownloadSources(raw.sources) || !raw.sources.length)) return null;
+    if (type === "hello" && (!isRecord(raw.info) ||
+        (raw.info.downloadSources !== undefined && !isDownloadSources(raw.info.downloadSources)))) return null;
+    return raw as unknown as HostEvent;
   } catch {
     return null;
   }
@@ -74,8 +93,15 @@ export function createHostBridge(): HostBridge {
     return {
       available: true,
       mode: "webview2",
-      post(msg) {
-        wv.postMessage({ protocolVersion: PROTOCOL_VERSION, ...msg });
+      post(msg, files) {
+        const data = { protocolVersion: PROTOCOL_VERSION, ...msg };
+        if (files?.length && wv.postMessageWithAdditionalObjects) {
+          try {
+            wv.postMessageWithAdditionalObjects(data, files);
+            return;
+          } catch { /* Let the host report that it received no file objects. */ }
+        }
+        wv.postMessage(data);
       },
       subscribe(fn) {
         const handler = (ev: { data: unknown }) => {

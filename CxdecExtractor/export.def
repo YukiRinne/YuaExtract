@@ -3,3 +3,5 @@ EXPORTS
 	ExtractPackage
 	ExtractPackageEx
 	SetExtractProgressCallback
+	GetBatchExtractorReady
+	ExtractPackageManaged

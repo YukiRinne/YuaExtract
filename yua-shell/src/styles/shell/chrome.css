@@ -26,7 +26,7 @@
   padding-left: 14px;
   user-select: none;
 }
-.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.brand { display: flex; flex: none; align-items: center; gap: 10px; }
 .brand img { width: 22px; height: 22px; border-radius: 6px; object-fit: cover; box-shadow: 0 0 0 1px var(--line); }
 .brand > span { margin-right: 8px; font-size: 13px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
 .nav {
@@ -40,6 +40,7 @@
 .nav-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   height: 26px;
   padding: 0 12px;
@@ -56,7 +57,7 @@
 .nav-btn[aria-selected="true"] { background: var(--panel); color: var(--ink); box-shadow: var(--raise); }
 .nav-btn[aria-selected="true"] svg { color: var(--accent-text); }
 
-.title-right { display: flex; align-self: stretch; align-items: center; gap: 4px; }
+.title-right { display: flex; flex: none; align-self: stretch; align-items: center; gap: 4px; }
 .title-right > .ghost {
   justify-content: flex-start;
   gap: 8px;
@@ -69,7 +70,13 @@
 .title-right > .ghost:hover:not(:disabled) { border-color: var(--line-2); background: var(--panel); color: var(--dim); }
 .ghost-label { flex: 1; text-align: left; }
 .title-right > .icon-btn { width: 30px; height: 30px; margin-left: 2px; }
-.win-ctrls { display: flex; align-self: stretch; margin-left: 4px; }
+.win-ctrls {
+  display: flex;
+  align-self: stretch;
+  margin-left: 4px;
+  /* Leave the top resize strip and top-right resize corner outside the buttons. */
+  padding: 5px 10px 0 0;
+}
 .win-btn {
   display: grid;
   place-items: center;

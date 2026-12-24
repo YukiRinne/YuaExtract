@@ -12,6 +12,7 @@
 #include "HashNameRestorer.h"
 #include "OnlineUpdate.h"
 #include "YuaExtractHost.h"
+#include "BatchHost.h"
 #include "YuaExtractWorkspace.h"
 #include "YuaRestoreWindow.h"
 #include "resource.h"
@@ -277,6 +278,7 @@ namespace
     constexpr wchar_t kWindowClass[] = L"YuaExtractMainWindow";
     constexpr UINT_PTR kRefreshTimerId = 1;
     constexpr UINT_PTR kClosePollTimerId = 3;
+    constexpr UINT_PTR kBatchPollTimerId = 4;
     constexpr UINT kRefreshIntervalMs = 1500;
     constexpr UINT kClosePollIntervalMs = 200;
 
@@ -478,6 +480,9 @@ namespace
         // 期间任何会 SyncTarget / ResetJob / 起进程的重入动作都必须拒掉，
         // 避免第二次点击同时跑一遍预检。
         bool PrepareBusy = false;
+        BatchHost::Session Batch;
+        std::uint64_t BatchRevision = static_cast<std::uint64_t>(-1);
+        bool BatchWasBusy = false;
     };
 
     UiContext* ContextOf(HWND hwnd)
@@ -515,6 +520,7 @@ namespace
         void NotifySelfCheck(UiContext& context);
         void NotifyNotes(UiContext& context);
         void NotifyOverlay(const wchar_t* overlay, bool open);
+        void PollBatch(UiContext& context, bool force = false);
         void RequestConfirm(const wchar_t* action, const wchar_t* title, const std::wstring& body,
                             const wchar_t* okLabel, const wchar_t* cancelLabel, bool danger);
     }
@@ -868,8 +874,7 @@ namespace
         return text;
     }
 
-    // 作品列表随会社选择刷新。切换会社时旧的作品选择必须清掉，
-    // 否则会把 A 社的作品名当成 B 社的选择去加载。
+    // 刷新清单时保留有效选择。列表框只是投影，WebView 模式下可以没有控件。
     void RefillTitleList(UiContext& context)
     {
         HWND titles = ::GetDlgItem(context.Window, IDC_YUA_LIB_TITLES);
@@ -877,19 +882,29 @@ namespace
         {
             ::SendMessageW(titles, LB_RESETCONTENT, 0, 0);
         }
-        context.SelectedTitle.clear();
-        if (context.SelectedPublisher.empty())
-        {
-            return;
-        }
         const auto found = context.Catalog.titles.find(context.SelectedPublisher);
-        if (found == context.Catalog.titles.end() || !titles)
+        if (found == context.Catalog.titles.end())
+        {
+            context.SelectedTitle.clear();
+            return;
+        }
+        const auto& items = found->second;
+        const auto selected = std::find(items.begin(), items.end(), context.SelectedTitle);
+        if (selected == items.end())
+        {
+            context.SelectedTitle.clear();
+        }
+        if (!titles)
         {
             return;
         }
-        for (const std::wstring& title : found->second)
+        for (const std::wstring& title : items)
         {
             ::SendMessageW(titles, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(title.c_str()));
+        }
+        if (selected != items.end())
+        {
+            ::SendMessageW(titles, LB_SETCURSEL, static_cast<WPARAM>(selected - items.begin()), 0);
         }
     }
 
@@ -931,6 +946,7 @@ namespace
         }
         RefillTitleList(context);
         Bridge::NotifyLibrary(context);
+        Bridge::NotifyUi(context, L"selection");
     }
 
     // ---------- 字体、画刷与现代控件自绘 ----------
@@ -3065,7 +3081,7 @@ namespace
     // 光在 StartJob 里检查太晚 —— 那些动作在 StartJob 之前就已经改过 context 了。
     bool JobBusy(const UiContext& context)
     {
-        return context.JobActive || context.ClosePending;
+        return context.JobActive || context.ClosePending || context.Batch.Busy();
     }
 
     bool RejectIfBusy(UiContext& context, const wchar_t* action)
@@ -4433,6 +4449,7 @@ namespace
     void OnPublisherSelected(UiContext& context)
     {
         context.SelectedPublisher = ListBoxSelectedText(::GetDlgItem(context.Window, IDC_YUA_LIB_PUBLISHERS));
+        context.SelectedTitle.clear();
         RefillTitleList(context);
         context.RenderedOverview.clear();
         UpdateOverview(context);
@@ -7389,6 +7406,11 @@ namespace
 
             case WM_TIMER:
             {
+                if (wParam == kBatchPollTimerId)
+                {
+                    Bridge::PollBatch(*context);
+                    return 0;
+                }
                 if (wParam == kClosePollTimerId)
                 {
                     if (!context->ClosePending)
@@ -7400,6 +7422,7 @@ namespace
                     {
                         return 0;
                     }
+                    if (context->Batch.Busy()) return 0;
                     if (!TryStopJobForClose(*context))
                     {
                         // 线程还没退：保持窗口和句柄，下一拍再看。绝不在这里盲关句柄或销毁上下文。
@@ -7730,6 +7753,14 @@ namespace
                 }
                 // 从第一次 Confirm 之前就置 Closing：模态框会泵消息，重复 WM_CLOSE 不能重入。
                 context->Closing = true;
+                if (context->Batch.Busy())
+                {
+                    context->Batch.Cancel();
+                    Bridge::PollBatch(*context);
+                    context->ClosePending = true;
+                    ::SetTimer(hwnd, kClosePollTimerId, kClosePollIntervalMs, nullptr);
+                    return 0;
+                }
                 if (context->JobActive)
                 {
                     if (Bridge::UsingWebView() && !Bridge::CloseConfirmed())
@@ -7779,6 +7810,8 @@ namespace
             {
                 ::KillTimer(hwnd, kRefreshTimerId);
                 ::KillTimer(hwnd, kClosePollTimerId);
+                ::KillTimer(hwnd, kBatchPollTimerId);
+                context->Batch.Shutdown();
                 // WM_CLOSE 正常路径已经 join 过线程；这里只做兜底。**绝不**在线程还活着时
                 // 释放 Lock / context：如果 0 等待拿不到，就保留句柄与 Lock，让进程退出时
                 // 一并结束。TerminateThread 会把线程丢在持锁状态，坚决不用。

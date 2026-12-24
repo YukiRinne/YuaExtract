@@ -64,6 +64,7 @@ namespace Engine
                     // 两套入口都拿到后就不再拦截 GetProcAddress，避免继续影响宿主行为。
                     if (extractor->IsInitialized())
                     {
+                        app->MarkExtractorReady();
                         HookUtils::InlineHook::UnHook(g_GetProcAddressFunction, HookGetProcAddress);
                     }
                 }
@@ -77,7 +78,6 @@ namespace Engine
     Application::Application()
     {
         this->mCurrentDirectoryPath = Path::GetDirectoryName(Util::GetModulePathW(::GetModuleHandleW(NULL)));
-        this->mTVPExporterInitialized = false;
         this->mExtractor = new ExtractCore();
 
         // 默认输出放到游戏目录，方便直接随游戏部署和查找结果。
@@ -104,13 +104,25 @@ namespace Engine
 
     void Application::InitializeTVPEngine(iTVPFunctionExporter* exporter)
     {
-        this->mTVPExporterInitialized = TVPInitImportStub(exporter);
+        const bool initialized = TVPInitImportStub(exporter);
         TVPSetCommandLine(L"-debugwin", L"yes");
+        if (initialized)
+            mBatchReadyFlags.fetch_or(ImportReady, std::memory_order_acq_rel);
     }
 
     bool Application::IsTVPEngineInitialize()
     {
-        return this->mTVPExporterInitialized;
+        return (mBatchReadyFlags.load(std::memory_order_acquire) & ImportReady) != 0;
+    }
+
+    void Application::MarkExtractorReady()
+    {
+        mBatchReadyFlags.fetch_or(CoreReady, std::memory_order_acq_rel);
+    }
+
+    bool Application::IsBatchExtractorReady() const
+    {
+        return mBatchReadyFlags.load(std::memory_order_acquire) == (ImportReady | CoreReady);
     }
 
     ExtractCore* Application::GetExtractor()

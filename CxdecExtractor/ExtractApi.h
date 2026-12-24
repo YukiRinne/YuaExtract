@@ -15,8 +15,11 @@ namespace Engine
         ExtractTaskIndexLoaded = 2,
         ExtractTaskExtracting = 3,
         ExtractTaskCompleted = 4,
-        ExtractTaskFailed = 5
+        ExtractTaskFailed = 5,
+        ExtractTaskCancelled = 6
     };
+
+    enum class ManagedExtractResult : unsigned int { Success, Failed, Cancelled };
 
     using tExtractProgressCallback = void (WINAPI*)(
         unsigned int taskId,
@@ -30,4 +33,7 @@ namespace Engine
 
 using tExtractPackageProc = void (WINAPI*)(const wchar_t* packageName);
 using tExtractPackageExProc = BOOL (WINAPI*)(const wchar_t* packagePath, const wchar_t* outputDirectory, unsigned int taskId);
+using tExtractPackageManagedProc = Engine::ManagedExtractResult (WINAPI*)(
+    const wchar_t* packagePath, const wchar_t* outputDirectory, unsigned int taskId, HANDLE cancelEvent);
+using tGetBatchExtractorReadyProc = BOOL (WINAPI*)();
 using tSetExtractProgressCallbackProc = void (WINAPI*)(Engine::tExtractProgressCallback callback, void* context);

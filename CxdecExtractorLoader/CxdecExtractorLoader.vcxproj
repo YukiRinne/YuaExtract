@@ -106,10 +106,6 @@
       <LargeAddressAware>false</LargeAddressAware>
       <AdditionalDependencies>$(SolutionDir)third_party\webview2\x86\WebView2LoaderStatic.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
-    <PostBuildEvent>
-      <Command>if exist "$(SolutionDir)yua-shell\dist\index.html" xcopy /E /I /Y "$(SolutionDir)yua-shell\dist\*" "$(OutDir)shell\"</Command>
-      <Message>复制 yua-shell 生产构建到 $(OutDir)shell\</Message>
-    </PostBuildEvent>
     <Manifest>
       <VerboseOutput>false</VerboseOutput>
     </Manifest>
@@ -167,10 +163,6 @@
       <!-- WebView2 静态加载器（x86）：不引入 Win10 专有导入，Win7 SP1 也能加载。 -->
       <AdditionalDependencies>$(SolutionDir)third_party\webview2\x86\WebView2LoaderStatic.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
-    <PostBuildEvent>
-      <Command>if exist "$(SolutionDir)yua-shell\dist\index.html" xcopy /E /I /Y "$(SolutionDir)yua-shell\dist\*" "$(OutDir)shell\"</Command>
-      <Message>复制 yua-shell 生产构建到 $(OutDir)shell\</Message>
-    </PostBuildEvent>
     <Manifest>
       <VerboseOutput>false</VerboseOutput>
     </Manifest>
@@ -262,6 +254,9 @@
     <Image Include="YuaExtract_1.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="SyncYuaShell" AfterTargets="Build">
+    <Exec Command="powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\scripts\sync-shell.ps1&quot; -ShellDist &quot;$(MSBuildProjectDirectory)\..\yua-shell\dist&quot; -Destination &quot;$(OutDir)shell&quot;" />
+  </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
 </Project>

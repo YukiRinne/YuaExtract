@@ -1,7 +1,10 @@
 import { emitHostEvent } from "../bridge";
+import { isBatchActive } from "../lib/interaction";
 import type {
+  BatchState,
   DownloadSource,
   ExtensionEntry,
+  ExtractMode,
   ExtractTask,
   HostInfo,
   HostRequest,
@@ -123,12 +126,12 @@ export function attachMockBackend() {
   window.__YUA_MOCK__ = true;
   let library = seedLibrary.map((e) => ({ ...e }));
   let workspace: WorkspaceSnapshot = emptyWorkspace();
-  let mode: "extension" | "studio" | "classic" = "classic";
+  let mode: ExtractMode = "classic";
   let selected = { publisher: "Wamsoft", title: "星夜回廊" };
   let sourceOverride = "";
   let testOverride = "";
   let downloadSources: DownloadSource[] = [...(info.downloadSources ?? [])];
-  let meta: Partial<ExtensionEntry> = {
+  let meta = {
     publisher: "Wamsoft",
     title: "星夜回廊",
     contributor: "meika",
@@ -154,6 +157,10 @@ export function attachMockBackend() {
   let restoreTasks: RestoreTask[] = [];
   let restoreStats = zeroRestore();
   let batchTasks: ExtractTask[] = [];
+  let batchState: BatchState = "idle";
+  let batchNumber = 0;
+  let batchOutputDir: string | undefined;
+  let batchError: string | undefined;
 
   const schedule = (fn: () => void, ms: number) => {
     const id = window.setTimeout(fn, ms);
@@ -162,7 +169,14 @@ export function attachMockBackend() {
   };
 
   const pushWs = () => emitHostEvent({ type: "workspace", workspace: { ...workspace } });
-  const pushLib = () => emitHostEvent({ type: "library", entries: library.map((e) => ({ ...e })) });
+  const pushSelection = () => emitHostEvent({
+    type: "uiSync",
+    patch: { selectedPublisher: selected.publisher || null, selectedTitle: selected.title || null },
+  });
+  const pushLib = () => {
+    emitHostEvent({ type: "library", entries: library.map((e) => ({ ...e })) });
+    pushSelection();
+  };
 
   const applyExe = (path: string) => {
     const name = path.split(/[/\\]/).pop() ?? path;
@@ -188,11 +202,20 @@ export function attachMockBackend() {
   }) as EventListener);
 
   function handle(req: HostRequest) {
+    if (isBatchActive(batchState) && (req.type === "setMode" || req.type === "selectExtension")) {
+      toast("warn", "批量任务仍在运行", "请先等待当前任务结束。");
+      if (req.type === "setMode") emitHostEvent({ type: "uiSync", patch: { mode } });
+      else pushSelection();
+      pushBatch();
+      return;
+    }
     switch (req.type) {
       case "ready":
         emitHostEvent({ type: "hello", info });
         pushWs();
         pushLib();
+        pushBatch();
+        emitHostEvent({ type: "uiSync", patch: { mode } });
         log("info", "YuaExtract", "WebView 壳已就绪（mock 后端）。");
         break;
       case "browseExe":
@@ -206,16 +229,21 @@ export function attachMockBackend() {
         break;
       case "setMode":
         mode = req.mode;
+        emitHostEvent({ type: "uiSync", patch: { mode } });
         log("info", "YuaExtract", `模式切换为 ${req.mode}`);
         pushWs();
         break;
       case "selectExtension":
-        selected = { publisher: req.publisher ?? "", title: req.title ?? "" };
         const hit = library.find((e) => e.publisher === req.publisher && e.title === req.title);
         if (hit) {
+          selected = { publisher: hit.publisher, title: hit.title };
           workspace.publisher = hit.publisher;
           workspace.title = workspace.title || hit.title;
+        } else if (req.publisher === null && req.title === null) {
+          selected = { publisher: "", title: "" };
+          workspace.publisher = null;
         }
+        pushSelection();
         pushWs();
         break;
       case "runStep":
@@ -267,6 +295,7 @@ export function attachMockBackend() {
         break;
       case "saveMeta":
         meta = { ...meta, ...req.meta };
+        emitHostEvent({ type: "uiSync", patch: { draftMeta: { ...meta } } });
         note("扩展集信息已更新", "重新执行「生成当前游戏扩展集」后新信息才会写进档案。");
         break;
       case "dryRunSet":
@@ -386,10 +415,14 @@ export function attachMockBackend() {
         note("清空完成", "删除 0 个文件（mock）。");
         emitHostEvent({ type: "collect", ...collect });
         break;
-      case "enqueueXp3":
-        for (const name of req.names) {
+      case "enqueueXp3": {
+        if (isBatchActive(batchState)) break;
+        if (batchState !== "idle") batchTasks = batchTasks.filter((task) => task.status === "queued");
+        const names = req.names.length || req.fromDrop ? req.names : ["data.xp3", "patch.xp3", "voice.xp3"];
+        for (const name of names) {
+          if (!/\.xp3$/i.test(name) || batchTasks.some((task) => task.file.toLowerCase() === name.toLowerCase())) continue;
           batchTasks.push({
-            id: `${name}-${Math.random().toString(36).slice(2, 6)}`,
+            id: `${batchNumber + 1}-${name}`,
             file: name,
             status: "queued",
             progress: 0,
@@ -397,15 +430,17 @@ export function attachMockBackend() {
             size: `${(8 + Math.random() * 40).toFixed(1)} MB`,
           });
         }
-        emitHostEvent({ type: "batch", tasks: batchTasks, stats: batchStats() });
+        batchState = "idle";
+        batchError = undefined;
+        batchOutputDir = undefined;
+        pushBatch();
         break;
+      }
       case "startBatch":
-        startBatch();
+        startBatch(req.outputDir);
         break;
       case "stopBatch":
-        window.clearInterval(batchTimer);
-        batchTimer = 0;
-        job("extract", "idle", 1, "解包已中止。");
+        stopBatch();
         break;
       case "openLegacy":
         emitHostEvent({ type: "overlayHint", overlay: "legacy", open: true });
@@ -606,40 +641,87 @@ export function attachMockBackend() {
     }, 180) as unknown as number;
   }
 
-  function startBatch() {
-    if (!batchTasks.length) {
-      toast("warn", "没有可处理的 XP3 文件。", "把 *.xp3 拖进解包窗口排队即可。");
+  function startBatch(outputOverride: string) {
+    if (isBatchActive(batchState)) return;
+    // The demo has no native picker. Cancel the implicit selection and retain the queue.
+    if (!workspace.exe) return;
+    if (batchTasks.length === 0) {
+      batchState = "failed";
+      batchError = "没有可处理的 XP3 文件。";
+      pushBatch();
       return;
     }
-    job("extract", "running", 0.05, "正在解包……");
-    workspace.extractReady = true;
-    window.clearInterval(batchTimer);
-    batchTimer = window.setInterval(() => {
-      for (const t of batchTasks) {
-        if (t.status === "queued") {
-          if (batchTasks.filter((x) => x.status === "running").length < 2) t.status = "running";
-        }
-        if (t.status === "running") {
-          t.progress = Math.min(1, t.progress + 0.08);
-          t.detail = t.progress >= 1 ? "完成" : "读取索引 / 写出文件…";
-          if (t.progress >= 1) t.status = t.file.includes("patch") && false ? "failed" : "done";
-        }
-      }
-      emitHostEvent({ type: "batch", tasks: [...batchTasks], stats: batchStats() });
-      if (batchTasks.every((t) => t.status === "done" || t.status === "failed")) {
-        job("extract", "success", 1, "所有解包任务已完成。");
-        window.clearInterval(batchTimer);
+    const useWorkspaceOutput = !outputOverride.trim();
+    batchNumber += 1;
+    batchTasks = batchTasks.map((task, index) => ({
+      ...task,
+      id: `${batchNumber}-${index + 1}`,
+      status: "queued",
+      progress: 0,
+      detail: "等待开始",
+    }));
+    batchOutputDir = outputOverride.trim() || workspace.extractDir || undefined;
+    batchError = undefined;
+    batchState = "preparing";
+    pushBatch();
+    const tick = () => {
+      if (batchState === "cancelling") return;
+      batchState = "running";
+      const task = batchTasks.find((item) => item.status === "running") ?? batchTasks.find((item) => item.status === "queued");
+      if (!task) {
+        batchState = "completed";
         batchTimer = 0;
-        pushWs();
+        if (useWorkspaceOutput) {
+          workspace.extractReady = true;
+          pushWs();
+        }
+      } else {
+        task.progress = Math.min(1, task.progress + 0.1);
+        task.status = task.progress >= 1 ? "done" : "running";
+        task.detail = task.status === "done" ? "完成" : "读取索引 / 写出文件…";
+        batchTimer = window.setTimeout(tick, 160);
       }
-    }, 200) as unknown as number;
+      pushBatch();
+    };
+    batchTimer = window.setTimeout(tick, 120);
+  }
+
+  function stopBatch() {
+    if (!isBatchActive(batchState) || batchState === "cancelling") return;
+    window.clearTimeout(batchTimer);
+    batchState = "cancelling";
+    pushBatch();
+    batchTimer = window.setTimeout(() => {
+      for (const task of batchTasks) {
+        if (task.status === "queued" || task.status === "running") {
+          task.status = "cancelled";
+          task.detail = "";
+        }
+      }
+      batchState = "cancelled";
+      batchTimer = 0;
+      pushBatch();
+    }, 120);
+  }
+
+  function pushBatch() {
+    emitHostEvent({
+      type: "batch",
+      tasks: batchTasks.map((task) => ({ ...task })),
+      stats: batchStats(),
+      state: batchState,
+      sessionId: "mock",
+      batchId: batchNumber ? String(batchNumber) : undefined,
+      error: batchError,
+      outputDir: batchOutputDir,
+    });
   }
 
   function batchStats() {
     return {
       total: batchTasks.length,
-      batch: 1,
-      batchTotal: 1,
+      batch: batchNumber ? 1 : 0,
+      batchTotal: batchNumber ? 1 : 0,
       running: batchTasks.filter((t) => t.status === "running").length,
       done: batchTasks.filter((t) => t.status === "done").length,
       failed: batchTasks.filter((t) => t.status === "failed").length,

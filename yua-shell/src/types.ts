@@ -94,7 +94,7 @@ export interface RestoreTask {
 export interface ExtractTask {
   id: string;
   file: string;
-  status: "queued" | "running" | "done" | "failed";
+  status: "queued" | "running" | "done" | "failed" | "cancelled";
   progress: number;
   detail: string;
   size: string;
@@ -185,8 +185,8 @@ type HostRequestMessage =
   | { id: string; type: "stopGame" }
   | { id: string; type: "clearCollectFiles" }
   | { id: string; type: "openCollectDir" }
-  | { id: string; type: "enqueueXp3"; names: string[] }
-  | { id: string; type: "startBatch"; outputDir: string; threads: number }
+  | { id: string; type: "enqueueXp3"; names: string[]; fromDrop?: true }
+  | { id: string; type: "startBatch"; outputDir: string }
   | { id: string; type: "stopBatch" }
   | { id: string; type: "openLegacy"; action: string; confirmed?: boolean }
   | { id: string; type: "confirmReply"; action: string; accepted: boolean }
@@ -224,7 +224,7 @@ export type HostEvent =
   | { type: "toast"; level: LogLevel; title: string; body: string }
   | { type: "restoreTasks"; tasks: RestoreTask[]; stats: RestoreStats; mining?: string }
   | { type: "collect"; running: boolean; uptime: number; pid: number; dirHit: number; dirTotal: number; fileHit: number; fileTotal: number; lines: { dir: string[]; file: string[] } }
-  | { type: "batch"; tasks: ExtractTask[]; stats: BatchStats }
+  | ({ type: "batch" } & Omit<BatchSnapshot, "state"> & { state?: BatchState })
   | { type: "selfCheck"; items: SelfCheckItem[] }
   | { type: "notes"; text: string }
   | { type: "picked"; kind: "exe" | "source" | "test" | "output"; path: string }
@@ -246,6 +246,8 @@ export type HostEvent =
         mode: ExtractMode;
         selectedPublisher: string | null;
         selectedTitle: string | null;
+        sourceOverride: string;
+        testOverride: string;
         lastAction: string;
         dryRunNote: string;
         draftMeta: {
@@ -282,6 +284,19 @@ export interface BatchStats {
   running: number;
   done: number;
   failed: number;
+}
+
+export type BatchState = "idle" | "preparing" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+
+export interface BatchSnapshot {
+  tasks: ExtractTask[];
+  stats: BatchStats;
+  state: BatchState;
+  busy?: boolean;
+  sessionId?: string;
+  batchId?: string;
+  error?: string;
+  outputDir?: string;
 }
 
 export interface ConfirmSpec {

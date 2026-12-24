@@ -1,4 +1,5 @@
 #include "BatchExtractorUI.h"
+#include "BatchIpc.h"
 #include "logdir.h"
 #include "utf8text.h"
 #include "resource.h"
@@ -88,6 +89,27 @@ namespace
         std::wstring OutputDirectory;
     };
 
+    struct ManagedTask
+    {
+        BatchIpc::TaskState State{BatchIpc::TaskState::Queued};
+        unsigned int Current{};
+        unsigned int Total{};
+        std::wstring Detail;
+        ULONGLONG LastProgress{};
+        bool HasTerminalDetail{};
+        bool Dirty{};
+    };
+
+    // Accessed under UiContext::QueueLock, except for the immutable handles.
+    struct ManagedBatch
+    {
+        HANDLE CancelEvent{};
+        HANDLE QuiescedEvent{};
+        std::vector<ManagedTask> Tasks;
+        bool InFlight{};
+        bool Finished{};
+    };
+
     struct TaskUpdateMessage
     {
         unsigned int TaskId;
@@ -124,6 +146,7 @@ namespace
         HANDLE WatchdogThread;
         std::vector<HANDLE> Workers;
         std::deque<PendingTask> Queue;
+        ManagedBatch* Managed{};
         std::vector<TaskRecord> Tasks;
         std::wstring DefaultOutputDirectory;
         std::wstring ModuleDirectory;
@@ -136,6 +159,16 @@ namespace
         bool CompletionNotified;
         // 上一次成功投递"正在解包"更新的时刻（GetTickCount，毫秒）。见 kProgressThrottleMs。
         LONG LastProgressPostTick;
+    };
+
+    class QueueGuard
+    {
+        CRITICAL_SECTION& lock;
+    public:
+        explicit QueueGuard(UiContext& context) : lock(context.QueueLock) { ::EnterCriticalSection(&lock); }
+        ~QueueGuard() { ::LeaveCriticalSection(&lock); }
+        QueueGuard(const QueueGuard&) = delete;
+        QueueGuard& operator=(const QueueGuard&) = delete;
     };
 
     std::wstring FormatString(const wchar_t* format, ...)
@@ -486,6 +519,8 @@ namespace
             {
                 task = *it;
                 context->Queue.erase(it);
+                if (context->Managed)
+                    context->Managed->InFlight = true;
                 hasTask = true;
                 break;
             }
@@ -816,6 +851,42 @@ namespace
         ::HeapFree(::GetProcessHeap(), 0, message);
     }
 
+    void MarkManagedFinished(UiContext& context)
+    {
+        auto& batch = *context.Managed;
+        if (!batch.InFlight && context.Queue.empty())
+        {
+            batch.Finished = true;
+            ::SetEvent(batch.QuiescedEvent);
+        }
+    }
+
+    void FinishManagedTask(UiContext& context, unsigned int taskId, Engine::ManagedExtractResult result)
+    {
+        QueueGuard lock(context);
+        auto& batch = *context.Managed;
+        auto& task = batch.Tasks[taskId - 1];
+        switch (result)
+        {
+            case Engine::ManagedExtractResult::Success:
+                task.State = BatchIpc::TaskState::Done;
+                task.Current = task.Total;
+                if (!task.HasTerminalDetail) task.Detail = L"解包完成";
+                break;
+            case Engine::ManagedExtractResult::Cancelled:
+                task.State = BatchIpc::TaskState::Cancelled;
+                if (!task.HasTerminalDetail) task.Detail = L"已停止解包，保留已输出的文件";
+                break;
+            case Engine::ManagedExtractResult::Failed:
+                task.State = BatchIpc::TaskState::Failed;
+                if (!task.HasTerminalDetail) task.Detail = L"解包失败，请查看 Extractor.log。";
+                break;
+        }
+        task.Dirty = true;
+        batch.InFlight = false;
+        MarkManagedFinished(context);
+    }
+
     DWORD WINAPI WorkerThreadProc(LPVOID parameter)
     {
         UiContext* context = (UiContext*)parameter;
@@ -831,6 +902,14 @@ namespace
                 {
                     break;
                 }
+                continue;
+            }
+
+            if (context->Managed)
+            {
+                const auto result = context->Startup.Api.ExtractPackageManaged(task.PackagePath.c_str(),
+                    task.OutputDirectory.c_str(), task.Id, context->Managed->CancelEvent);
+                FinishManagedTask(*context, task.Id, result);
                 continue;
             }
 
@@ -893,7 +972,28 @@ namespace
                                      const wchar_t* detail,
                                      void* context)
     {
-        PostTaskUpdate((UiContext*)context, taskId, state, current, total, packagePath, detail);
+        auto& ui = *static_cast<UiContext*>(context);
+        if (!ui.Managed)
+        {
+            PostTaskUpdate(&ui, taskId, state, current, total, packagePath, detail);
+            return;
+        }
+        QueueGuard lock(ui);
+        if (!taskId || taskId > ui.Managed->Tasks.size())
+            return;
+        auto& task = ui.Managed->Tasks[taskId - 1];
+        const ULONGLONG now = ::GetTickCount64();
+        if (state == Engine::ExtractTaskExtracting && now - task.LastProgress < 250)
+            return;
+        task.LastProgress = now;
+        task.State = BatchIpc::TaskState::Running;
+        task.Current = current;
+        task.Total = total;
+        task.Detail = detail ? detail : L"";
+        task.HasTerminalDetail = state == Engine::ExtractTaskCompleted || state == Engine::ExtractTaskFailed ||
+                                 state == Engine::ExtractTaskCancelled;
+        // The final state is committed by the worker after the engine returns.
+        task.Dirty = !task.HasTerminalDetail;
     }
 
     HFONT CreateExtractorFont(int pointSize, bool bold)
@@ -1239,6 +1339,244 @@ namespace
         return 1u;
     }
 
+    bool SendManagedFrame(HANDLE pipe, BatchIpc::Kind kind, unsigned int batchId,
+                          unsigned int& seq, std::vector<std::uint8_t> payload = {})
+    {
+        return BatchIpc::WriteFrame(pipe, {kind, batchId, ++seq, std::move(payload)}, nullptr, 2000) ==
+               BatchIpc::IoResult::Ok;
+    }
+
+    bool SendManagedError(HANDLE pipe, unsigned int batchId, unsigned int& seq, const wchar_t* message)
+    {
+        std::vector<std::uint8_t> payload;
+        return BatchIpc::PutString(payload, message) &&
+               SendManagedFrame(pipe, BatchIpc::Kind::Error, batchId, seq, std::move(payload));
+    }
+
+    bool ParseManagedStart(const BatchIpc::Frame& frame, std::deque<PendingTask>& pending, std::wstring& error)
+    {
+        BatchIpc::Reader reader{frame.payload};
+        std::wstring output;
+        std::uint32_t count;
+        if (!reader.String(output) || output.empty() || ::PathIsRelativeW(output.c_str()) ||
+            !reader.U32(count) || count == 0 || count > BatchIpc::MaxFiles)
+        {
+            error = L"批量解包请求缺少有效的输出目录或 XP3 封包。";
+            return false;
+        }
+
+        for (std::uint32_t index = 0; index < count; ++index)
+        {
+            std::wstring path;
+            if (!reader.String(path) || path.empty() || ::PathIsRelativeW(path.c_str()) || !IsSupportedPackage(path))
+            {
+                error = path.empty() ? L"批量解包请求包含无效的 XP3 路径。" :
+                                       L"找不到可用的 XP3 封包：" + path;
+                return false;
+            }
+            const wchar_t* filename = ::PathFindFileNameW(path.c_str());
+            const auto sameName = [filename](const PendingTask& task) {
+                return ::CompareStringOrdinal(filename, -1, ::PathFindFileNameW(task.PackagePath.c_str()), -1, TRUE) ==
+                       CSTR_EQUAL;
+            };
+            if (std::any_of(pending.begin(), pending.end(), sameName))
+            {
+                error = L"同名 XP3 会写入同一输出位置，请分开解包：" + std::wstring(filename);
+                return false;
+            }
+            pending.push_back({index + 1, frame.batchId, std::move(path), output});
+        }
+
+        if (!reader.End())
+        {
+            error = L"批量解包请求格式无效。";
+            return false;
+        }
+        return true;
+    }
+
+    void StopManagedBatch(UiContext& context)
+    {
+        QueueGuard lock(context);
+        auto& batch = *context.Managed;
+        ::SetEvent(batch.CancelEvent);
+        for (const auto& pending : context.Queue)
+        {
+            auto& task = batch.Tasks[pending.Id - 1];
+            task.State = BatchIpc::TaskState::Cancelled;
+            task.Detail = L"已取消，未开始解包";
+            task.Dirty = true;
+        }
+        context.Queue.clear();
+        ::ResetEvent(context.QueueEvent);
+        MarkManagedFinished(context);
+    }
+
+    bool SendManagedProgress(HANDLE pipe, UiContext& context, unsigned int batchId,
+                             unsigned int& seq, bool& finished)
+    {
+        std::vector<std::pair<unsigned int, ManagedTask>> updates;
+        auto outcome = BatchIpc::Outcome::Success;
+        {
+            QueueGuard lock(context);
+            auto& batch = *context.Managed;
+            finished = batch.Finished;
+            for (size_t index = 0; index < batch.Tasks.size(); ++index)
+            {
+                auto& task = batch.Tasks[index];
+                if (task.Dirty)
+                {
+                    updates.emplace_back(static_cast<unsigned int>(index + 1), task);
+                    task.Dirty = false;
+                }
+                if (task.State == BatchIpc::TaskState::Cancelled)
+                    outcome = BatchIpc::Outcome::Cancelled;
+                else if (task.State == BatchIpc::TaskState::Failed && outcome == BatchIpc::Outcome::Success)
+                    outcome = BatchIpc::Outcome::Failed;
+            }
+        }
+        for (const auto& [id, task] : updates)
+        {
+            std::vector<std::uint8_t> payload;
+            BatchIpc::PutU32(payload, id);
+            BatchIpc::PutU32(payload, static_cast<std::uint32_t>(task.State));
+            BatchIpc::PutU32(payload, task.Current);
+            BatchIpc::PutU32(payload, task.Total);
+            if (!BatchIpc::PutString(payload, std::wstring_view(task.Detail).substr(0, BatchIpc::MaxStringChars)) ||
+                !SendManagedFrame(pipe, BatchIpc::Kind::TaskUpdate, batchId, seq, std::move(payload)))
+                return false;
+        }
+        if (!finished)
+            return true;
+        std::vector<std::uint8_t> payload;
+        BatchIpc::PutU32(payload, static_cast<std::uint32_t>(outcome));
+        return SendManagedFrame(pipe, BatchIpc::Kind::Finished, batchId, seq, std::move(payload));
+    }
+
+    void RunManagedSession(HANDLE pipe, UiContext& context, unsigned int& seq)
+    {
+        unsigned int lastReceived = 0;
+        unsigned int batchId = 0;
+        unsigned int lastBatch = 0;
+        bool ready = false;
+        for (;;)
+        {
+            if (!ready && context.Startup.Api.GetBatchExtractorReady())
+            {
+                if (!SendManagedFrame(pipe, BatchIpc::Kind::Ready, 0, seq))
+                    return;
+                ready = true;
+            }
+            if (batchId)
+            {
+                bool finished = false;
+                if (!SendManagedProgress(pipe, context, batchId, seq, finished))
+                    return;
+                if (finished)
+                    batchId = 0;
+            }
+
+            BatchIpc::Frame frame;
+            const auto result = BatchIpc::ReadFrame(pipe, frame, nullptr, 80);
+            if (result == BatchIpc::IoResult::Timeout)
+                continue;
+            if (result != BatchIpc::IoResult::Ok || frame.seq != ++lastReceived)
+                return;
+
+            if (frame.kind == BatchIpc::Kind::Stop && frame.payload.empty())
+            {
+                if (batchId && frame.batchId == batchId)
+                    StopManagedBatch(context);
+                continue;
+            }
+            if (frame.kind != BatchIpc::Kind::Start || frame.batchId == 0)
+                return;
+
+            std::deque<PendingTask> pending;
+            std::wstring error;
+            if (!ready)
+                error = L"游戏解包接口尚未准备好。";
+            else if (batchId)
+                error = L"上一批封包还在处理。";
+            else if (frame.batchId <= lastBatch)
+                error = L"批次编号已使用。";
+            else
+                ParseManagedStart(frame, pending, error);
+
+            auto& batch = *context.Managed;
+            if (!error.empty())
+            {
+                if (!batchId)
+                    ::SetEvent(batch.QuiescedEvent);
+                if (!SendManagedError(pipe, frame.batchId, seq, error.c_str()))
+                    return;
+                continue;
+            }
+
+            std::vector<ManagedTask> tasks(pending.size());
+            ::ResetEvent(batch.QuiescedEvent);
+            if (!SendManagedFrame(pipe, BatchIpc::Kind::Started, frame.batchId, seq))
+                return;
+            {
+                QueueGuard lock(context);
+                ::ResetEvent(batch.CancelEvent);
+                batch.Tasks = std::move(tasks);
+                batch.Finished = false;
+                context.ActiveBatchId = frame.batchId;
+                context.Queue.swap(pending);
+                ::SetEvent(context.QueueEvent);
+            }
+            lastBatch = batchId = frame.batchId;
+        }
+    }
+
+    void RunManagedBatch(UiContext& context)
+    {
+        const auto& pipeName = context.Startup.BatchPipe;
+        if (!pipeName.starts_with(BatchIpc::PipePrefix))
+            return;
+        BatchIpc::Detail::Handle pipe(::CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE,
+            0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+        if (pipe.value == INVALID_HANDLE_VALUE)
+            return;
+
+        unsigned int seq = 0;
+        if (!SendManagedFrame(pipe.value, BatchIpc::Kind::Hello, 0, seq))
+            return;
+        if (context.Startup.StartupError)
+        {
+            SendManagedError(pipe.value, 0, seq, context.Startup.StartupError);
+            return;
+        }
+
+        BatchIpc::Detail::Handle cancel(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        const auto eventName = BatchIpc::QuiescedEventName(pipeName);
+        BatchIpc::Detail::Handle quiesced(::OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName.c_str()));
+        if (!cancel.value || !quiesced.value || !context.QueueEvent || !context.StopEvent)
+        {
+            SendManagedError(pipe.value, 0, seq, L"无法初始化游戏进程的批量解包会话。");
+            return;
+        }
+
+        ManagedBatch batch;
+        batch.CancelEvent = cancel.value;
+        batch.QuiescedEvent = quiesced.value;
+        context.Managed = &batch;
+        context.Startup.Api.SetExtractProgressCallback(ExtractProgressThunk, &context);
+        BatchIpc::Detail::Handle worker(::CreateThread(nullptr, 0, WorkerThreadProc, &context, 0, nullptr));
+        if (worker.value)
+        {
+            RunManagedSession(pipe.value, context, seq);
+            StopManagedBatch(context);
+            ::SetEvent(context.StopEvent);
+            ::WaitForSingleObject(worker.value, INFINITE);
+        }
+        else
+            SendManagedError(pipe.value, 0, seq, L"无法创建批量解包工作线程。");
+        context.Startup.Api.SetExtractProgressCallback(nullptr, nullptr);
+        context.Managed = nullptr;
+    }
+
     INT_PTR CALLBACK ExtractorDialogWindProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     {
         UiContext* context = (UiContext*)::GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -1566,6 +1904,19 @@ namespace UI
 
         std::wstring gameDirectory = GetDirectoryName(GetModulePath(::GetModuleHandleW(nullptr)));
         context->DefaultOutputDirectory = CombinePath(gameDirectory, L"Extractor_Output");
+
+        if (!startup.BatchPipe.empty())
+        {
+            RunManagedBatch(*context);
+            if (context->QueueEvent)
+                ::CloseHandle(context->QueueEvent);
+            if (context->StopEvent)
+                ::CloseHandle(context->StopEvent);
+            ::DeleteCriticalSection(&context->LogLock);
+            ::DeleteCriticalSection(&context->QueueLock);
+            delete context;
+            return 0u;
+        }
 
         if (context->Startup.Api.SetExtractProgressCallback)
         {

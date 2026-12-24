@@ -13,22 +13,19 @@ on:
         required: false
         default: ''
 
-# 打 tag 时需要用 GITHUB_TOKEN 创建 Release
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # 发布用：只出成品，剥掉链接副产物，供下载与发版。
   release:
     name: Release x86
-    # .sln 是 VS17（17.6），17 个项目统一 v143 工具集，windows-2022 镜像与之匹配。
-    # 本地若只装了更新的工具集（如 v145），需要 /p:PlatformToolset=vXXX 覆盖，CI 上不需要。
     runs-on: windows-2022
-
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -40,100 +37,81 @@ jobs:
           cache: npm
           cache-dependency-path: yua-shell/package-lock.json
 
-      - name: Build frontend
-        working-directory: yua-shell
-        shell: pwsh
-        run: |
-          npm ci
-          if ($LASTEXITCODE -ne 0) { throw "npm ci failed with exit code $LASTEXITCODE." }
-          npm run typecheck
-          if ($LASTEXITCODE -ne 0) { throw "npm run typecheck failed with exit code $LASTEXITCODE." }
-          npm run build
-          if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE." }
-
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v3
 
-      # 产物包名用短哈希（github.sha 是 40 位，默认拿它命名会是一长串数字）
-      - name: Short sha
-        id: sha
+      - name: Verify packaging safeguards
         shell: pwsh
-        run: |
-          "sha=$('${{ github.sha }}'.Substring(0, 8))" >> $env:GITHUB_OUTPUT
+        run: ./tests/packaging/run.ps1
 
-      - name: Build Release x86
+      - name: Build and package Release x86
+        id: release
         shell: pwsh
+        env:
+          YUA_TOOLSET: ${{ inputs.toolset }}
         run: |
-          $params = @(
-            'YuaExtract.sln',
-            '/p:Configuration=Release',
-            '/p:Platform=x86',
-            '/m', '/v:minimal', '/nologo'
-          )
-          if ('${{ inputs.toolset }}' -ne '') {
-            $params += "/p:PlatformToolset=${{ inputs.toolset }}"
-          }
-          msbuild @params
+          $expectedTag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME }
+          $release = & ./scripts/build.ps1 -Configuration Release -Toolset $env:YUA_TOOLSET -ExpectedTag $expectedTag -InstallFrontend
+          "path=$($release.FullName)" >> $env:GITHUB_OUTPUT
+          "tag=$($release.Name)" >> $env:GITHUB_OUTPUT
+          "sha=$($env:GITHUB_SHA.Substring(0, 8))" >> $env:GITHUB_OUTPUT
 
-      # CxdecKeyStatic 等项目的 post-build 已清自己的 .lib/.exp，这里兜底清理全局副产物
-      - name: Strip link byproducts
+      - name: Test shell in Chromium
         shell: pwsh
+        env:
+          YUA_PROD_DIST: ${{ steps.release.outputs.path }}/app/shell
         run: |
-          Get-ChildItem Release -Recurse -Include *.pdb, *.lib, *.exp -File -ErrorAction SilentlyContinue |
-            Remove-Item -Force -ErrorAction SilentlyContinue
+          node ./yua-shell/node_modules/playwright/cli.js install chromium
+          if ($LASTEXITCODE -ne 0) { throw "Chromium installation failed with exit code $LASTEXITCODE." }
+          node ./yua-shell/tests/run.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Shell regression tests failed with exit code $LASTEXITCODE." }
 
-      - name: Verify release shell
+      - name: Test native x86 regressions
         shell: pwsh
-        run: |
-          $shell = 'Release/shell'
-          if (-not (Test-Path -LiteralPath "$shell/index.html" -PathType Leaf)) {
-            throw "Release shell is incomplete: $shell/index.html is missing."
-          }
-          foreach ($directory in @('assets', 'brand')) {
-            $path = Join-Path $shell $directory
-            if (-not (Test-Path -LiteralPath $path -PathType Container)) {
-              throw "Release shell is incomplete: $path is missing."
-            }
-            if (@(Get-ChildItem -LiteralPath $path -Recurse -File).Count -eq 0) {
-              throw "Release shell is incomplete: $path contains no files."
-            }
-          }
+        env:
+          YUA_TOOLSET: ${{ inputs.toolset }}
+        run: ./tests/native/run.ps1 -Toolset $env:YUA_TOOLSET
 
-      - name: List output
-        shell: pwsh
-        run: |
-          Get-ChildItem Release -Recurse -File |
-            ForEach-Object { "{0,10:N0}  {1}" -f $_.Length, $_.FullName.Substring($PWD.Path.Length + 1) }
-
-      - name: Upload artifact
+      - name: Upload release artifact
         uses: actions/upload-artifact@v7
         with:
-          name: YuaExtract-${{ steps.sha.outputs.sha }}
-          path: Release/**
+          name: YuaExtract-${{ steps.release.outputs.sha }}
+          path: |
+            ${{ steps.release.outputs.path }}/app/
+            ${{ steps.release.outputs.path }}/YuaExtract-${{ steps.release.outputs.tag }}.zip
+            ${{ steps.release.outputs.path }}/artifact-manifest.json
           if-no-files-found: error
 
-      - name: Package release zip
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
-        run: |
-          Compress-Archive -Path Release/* `
-            -DestinationPath "YuaExtract-${{ github.ref_name }}.zip" -Force
-
-      - name: Create release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Verify tag and reconcile release assets
+        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          YUA_RELEASE_DIR: ${{ steps.release.outputs.path }}
         run: |
-          gh release create "${{ github.ref_name }}" `
-            "YuaExtract-${{ github.ref_name }}.zip" `
-            --title "YuaExtract ${{ github.ref_name }}" --notes-from-tag
+          $tag = $env:GITHUB_REF_NAME
+          $zip = Join-Path $env:YUA_RELEASE_DIR "YuaExtract-$tag.zip"
+          $manifest = Join-Path $env:YUA_RELEASE_DIR 'artifact-manifest.json'
+          $commit = gh api "repos/{owner}/{repo}/commits/$tag" --jq '.sha'
+          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:GITHUB_SHA) { throw "Tag $tag changed since checkout." }
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/tags/$tag"
+          $release = Invoke-RestMethod $url -Headers $headers -SkipHttpErrorCheck -StatusCodeVariable status
+          if ($status -eq 404) {
+            gh release create $tag $zip $manifest --verify-tag --title "YuaExtract $tag" --notes-from-tag
+          } elseif ($status -eq 200 -and $release.tag_name -ceq $tag -and -not $release.draft) {
+            . ./scripts/release-common.ps1
+            $missing = @(Get-MissingReleaseAssets -Paths @($zip, $manifest) -Assets $release.assets)
+            if (!$missing.Count) { Write-Host "Verified existing release $tag."; return }
+            gh release upload $tag @missing
+          } else {
+            throw "Cannot verify the existing release for $tag (HTTP $status)."
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Release update failed with exit code $LASTEXITCODE." }
 
-  # 排查用：保留编译中间产物（.pdb/.lib/.exp），不打 tag 也不发版。
   debug:
     name: Debug x86（含中间产物）
     runs-on: windows-2022
-
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -145,67 +123,22 @@ jobs:
           cache: npm
           cache-dependency-path: yua-shell/package-lock.json
 
-      - name: Build frontend
-        working-directory: yua-shell
-        shell: pwsh
-        run: |
-          npm ci
-          if ($LASTEXITCODE -ne 0) { throw "npm ci failed with exit code $LASTEXITCODE." }
-          npm run typecheck
-          if ($LASTEXITCODE -ne 0) { throw "npm run typecheck failed with exit code $LASTEXITCODE." }
-          npm run build
-          if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE." }
-
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v3
 
-      # 产物包名用短哈希（github.sha 是 40 位，默认拿它命名会是一长串数字）
-      - name: Short sha
-        id: sha
-        shell: pwsh
-        run: |
-          "sha=$('${{ github.sha }}'.Substring(0, 8))" >> $env:GITHUB_OUTPUT
-
       - name: Build Debug x86
+        id: debug
         shell: pwsh
+        env:
+          YUA_TOOLSET: ${{ inputs.toolset }}
         run: |
-          $params = @(
-            'YuaExtract.sln',
-            '/p:Configuration=Debug',
-            '/p:Platform=x86',
-            '/m', '/v:minimal', '/nologo'
-          )
-          if ('${{ inputs.toolset }}' -ne '') {
-            $params += "/p:PlatformToolset=${{ inputs.toolset }}"
-          }
-          msbuild @params
+          $debug = & ./scripts/build.ps1 -Configuration Debug -Toolset $env:YUA_TOOLSET -InstallFrontend
+          "path=$($debug.FullName)" >> $env:GITHUB_OUTPUT
+          "sha=$($env:GITHUB_SHA.Substring(0, 8))" >> $env:GITHUB_OUTPUT
 
-      - name: Verify debug shell
-        shell: pwsh
-        run: |
-          $shell = 'Debug/shell'
-          if (-not (Test-Path -LiteralPath "$shell/index.html" -PathType Leaf)) {
-            throw "Debug shell is incomplete: $shell/index.html is missing."
-          }
-          foreach ($directory in @('assets', 'brand')) {
-            $path = Join-Path $shell $directory
-            if (-not (Test-Path -LiteralPath $path -PathType Container)) {
-              throw "Debug shell is incomplete: $path is missing."
-            }
-            if (@(Get-ChildItem -LiteralPath $path -Recurse -File).Count -eq 0) {
-              throw "Debug shell is incomplete: $path contains no files."
-            }
-          }
-
-      - name: List output
-        shell: pwsh
-        run: |
-          Get-ChildItem Debug -Recurse -File |
-            ForEach-Object { "{0,10:N0}  {1}" -f $_.Length, $_.FullName.Substring($PWD.Path.Length + 1) }
-
-      - name: Upload artifact
+      - name: Upload debug artifact
         uses: actions/upload-artifact@v7
         with:
-          name: YuaExtract-${{ steps.sha.outputs.sha }}-debug
-          path: Debug/**
+          name: YuaExtract-${{ steps.debug.outputs.sha }}-debug
+          path: ${{ steps.debug.outputs.path }}/
           if-no-files-found: error

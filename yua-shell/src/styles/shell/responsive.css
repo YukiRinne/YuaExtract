@@ -16,6 +16,21 @@
   .stamp > span:nth-child(2) { grid-template-columns: 68px minmax(0, 1fr); }
 }
 
+@media (max-width: 720px) {
+  .titlebar { gap: 6px; padding-left: 10px; }
+  .brand { gap: 8px; }
+  .brand > span, .title-right > .ghost > .kbd { display: none; }
+  .nav-btn { padding: 0 6px; }
+  .title-right { gap: 3px; }
+  .title-right > .ghost { justify-content: center; width: 32px; padding: 0; }
+  .title-right > .icon-btn, .win-ctrls { margin-left: 0; }
+}
+
+@media (max-width: 560px) {
+  .nav-btn { width: 32px; height: 28px; padding: 0; }
+  .nav-btn > span { display: none; }
+}
+
 @media (max-height: 720px) {
   .greet { padding-top: 10px; padding-bottom: 10px; }
   .greet h1 { font-size: 18px; }

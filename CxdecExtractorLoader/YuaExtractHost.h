@@ -18,6 +18,7 @@
 #include <string>
 
 #include "log.h"
+#include "../Common/ProductVersion.h"
 
 namespace Yua
 {
@@ -117,7 +118,7 @@ namespace Detail
 
     // 界面标题与版本
     constexpr const wchar_t* kProductName = L"YuaExtract";
-    constexpr const wchar_t* kProductVersion = L"1.0.0";
+    constexpr const wchar_t* kProductVersion = YUA_VERSION_WTEXT;
 
     std::wstring LoaderDirectory();
     std::wstring LogDirectory();
@@ -139,7 +140,8 @@ namespace Detail
     //   CxdecStringDumper 会用它预填"待恢复目录"。
     // 只负责"起进程 + 注入"，不关闭本窗口，也不接管进度回调。
     bool LaunchGameWithModule(HWND owner, const std::wstring& dllFileName,
-                              const std::wstring& runtimeHashTargetDirectory, std::wstring& error);
+                              const std::wstring& runtimeHashTargetDirectory, std::wstring& error,
+                              const std::wstring& batchPipe = std::wstring(), HANDLE* childProcess = nullptr);
 
     // 选定目标后触发上游的 SteamStub 检测/反篡改补丁流程。
     // 状态是明确的：调用方不得再把"没产出 _crack.exe"当成可继续。

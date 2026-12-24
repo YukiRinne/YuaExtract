@@ -234,6 +234,6 @@
 .spark .spin { color: var(--accent-text); animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-.side-dock { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.side-dock { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .dock-btn { flex-direction: column; gap: 3px; min-width: 0; height: auto; min-height: 44px; padding: 5px 3px; font-size: 12px; }
 .dock-btn span { line-height: 1.2; text-align: center; white-space: normal; }

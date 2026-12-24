@@ -2,7 +2,7 @@
 
 The shell talks to the Win32 loader exclusively through `window.chrome.webview`.
 Every UI action is a JSON `HostRequest`. Every native notification is a JSON `HostEvent`.
-When the WebView2 object is missing (browser preview), `src/mock/backend.ts` handles the same messages.
+In development and demo builds, `src/mock/backend.ts` handles the same messages when WebView2 is missing. Production builds show a no-host diagnostic instead.
 
 ## Transport
 
@@ -21,11 +21,11 @@ Types live in `src/types.ts` (`HostRequest`, `HostEvent`).
 
 | type | When the UI sends it | Expected host work | Events to push |
 |---|---|---|---|
-| `ready` | First paint | Identify build, library, online base | `hello`, `workspace`, `library` |
+| `ready` | Every page subscription, including reload | Reset snapshot deduplication and send the current state | `hello`, `batch`, `workspace`, `library`, `uiSync` |
 | `browseExe` | 「选择」 | Native open-file dialog (`*.exe`) | `picked {kind:exe}` + `workspace` |
 | `setTarget` | Drag-drop or path typed | Validate PE, set workspace = game dir | `workspace`, `log` |
-| `setMode` | Mode pills | Persist mutually-exclusive mode | `workspace` |
-| `selectExtension` | Publisher / title lists | Remember current archive for mode 1 | `workspace` |
+| `setMode` | Mode pills | Confirm the effective mode, including on rejection | `uiSync` with `mode` |
+| `selectExtension` | Publisher / title lists | Confirm the effective selection after refreshing the list or rejecting a change | `uiSync` with `selectedPublisher` and `selectedTitle` |
 | `runStep` | 步骤 1/2/3 | Mode-dependent (see below) | `job`, `overlayHint`, `log`, `workspace` |
 | `checkStatus` | 检查状态 | Probe output dirs / mapping counts | `workspace`, `toast` |
 | `openWorkspace` / `openRestoreDir` / `openRestoreReport` | Aux buttons | `ShellExecute` the path | `toast` on failure |
@@ -46,7 +46,8 @@ Types live in `src/types.ts` (`HostRequest`, `HostEvent`).
 | `startRestore` | 还原窗口「开始」 | Offline restore via hidden `YuaRestoreWindow` engine, N threads, optional keep/infer | `restoreTasks`, `job`, `workspace` |
 | `stopRestore` | Close / abort | Cooperative stop, keep copied files | `restoreTasks`, `job` |
 | `startCollectDemo` / `stopGame` / `clearCollectFiles` / `openCollectDir` | Collect console | Game process control + mapping logs | `collect` |
-| `enqueueXp3` / `startBatch` / `stopBatch` | Batch extractor window | Queue `*.xp3`, extract into `Extractor_Output` | `batch` |
+| `enqueueXp3` | Batch picker / drop | Native multiselect or trusted WebView2 File objects; preserve full XP3 paths | `batch` |
+| `startBatch` / `stopBatch` | Batch extractor window | Start a managed single-worker session / cancel after the current resource completes | `batch` |
 | `openLegacy` | 原版功能 | Open upstream loader dialog (`extractor`/`dumper`/`hashRestore`/`keyStatic`/`repack`) | `overlayHint {legacy}` |
 | `windowControl` | Titlebar drag / resize / min / max / close | Native Win32 window state & `WM_SYSCOMMAND` move/resize | — |
 | `failDemo` | Screenshot / QA only | Optional; host may ignore | — |
@@ -56,7 +57,7 @@ Types live in `src/types.ts` (`HostRequest`, `HostEvent`).
 **Mode `extension` (该作扩展集提取)**
 
 1. Load selected `rules.int`, expand static tables into `StaticHash_Output` (no game launch). May prompt: extract static key → retry, or force unverified use.
-2. Launch game + inject `CxdecExtractorUI.dll` (same as classic step 1). Host should open the batch-extractor overlay via `overlayHint: batch`.
+2. Launch game + inject the original `CxdecExtractorUI.dll` dialog (same as classic step 1). The main shell's batch entry uses the separate managed flow described below.
 3. Open restore window (`overlayHint: restore`) using `StaticHash_Output` as the map directory.
 
 **Mode `studio` (该会社合集撞新作)** — reserved for phase 2. UI already disables the steps; host should no-op with an explanatory toast.
@@ -81,13 +82,22 @@ Types live in `src/types.ts` (`HostRequest`, `HostEvent`).
 | `toast` | level, title, body | Transient |
 | `restoreTasks` | tasks + `RestoreStats` + optional mining line | Push from worker threads, not the UI thread |
 | `collect` | pid, uptime, two counters, two log tails | Tails may be last ~1000 lines |
-| `batch` | extract tasks + stats | Same “terminal state written by worker” rule as restore |
+| `batch` | tasks, stats, sessionId, batchId, state, busy, error, outputDir | Independent from `job`; `busy` remains true while interrupted writes may still be active |
 | `selfCheck` | 7 items | Read-only; never mutate disk except a temp probe file that is deleted |
 | `notes` | text | Comment / contributor block |
 | `picked` | kind + path | Dialog results |
 | `overlayHint` | overlay id + open | Host asks the shell to show restore/collect/batch/legacy |
 | `hostConfirm` | `action` + `title` + `body` + `ok` + `cancel` + optional `danger` | Host asks the shell to show a confirm dialog; the shell replies with the `confirmReply` request (`action` + `accepted`) |
-| `uiSync` | reason + sourceDir/testDir/draftMeta/lastAction/dryRunNote + notes | Syncs MakeScreen overrides, draft metadata, dry-run summary, and note fields |
+| `uiSync` | `patch` with mode, selection, sourceOverride, testOverride, draftMeta, lastAction or dryRunNote | The shell applies host-confirmed values. Only an explicit single-field patch can change tab or logOpen. |
+
+## Managed batch extraction
+
+- `enqueueXp3 { names: [] }` opens the native multiselect picker. A drop sends `enqueueXp3 { names, fromDrop: true }` through `postMessageWithAdditionalObjects(message, File[])`. Names are preview text only; native code gets full paths from `ICoreWebView2File`. Missing File objects are rejected rather than guessed from names.
+- `startBatch { outputDir: string }` has no thread setting. Extraction uses one worker. An empty string selects the game's default `Extractor_Output`; a relative path resolves under the selected game directory. A custom directory is an independent export and does not become the restore or cleanup workspace.
+- The host validates paths, skips duplicates, rejects identical package basenames from different directories, and caps the queue at 128 packages. When no game is selected, starting may open the native target picker.
+- States are `idle`, `preparing`, `running`, `cancelling`, `completed`, `failed`, `cancelled`, and `interrupted`. Progress comes from actual worker resource counts. Generic `job` events do not replace batch state. Target changes and conflicting writes are blocked while `busy` is true, including an interrupted session awaiting quiescence.
+- `stopBatch` clears queued work and waits for the active resource to finish. Closing the overlay only hides it. Closing the application requests cancellation and keeps the host alive until writing stops. A terminal batch can retry the full selected queue.
+- The host creates a current-user-only pipe, rejects remote clients, verifies the child PID, and passes the endpoint only to that child through `YUA_BATCH_PIPE`. `Common/BatchIpc.h` defines the bounded binary protocol. A quiescence event keeps host controls locked across a disconnected pipe until the worker stops or the child exits. A healthy child session can serve subsequent batches.
 
 ## Security notes (must stay on the C++ side)
 

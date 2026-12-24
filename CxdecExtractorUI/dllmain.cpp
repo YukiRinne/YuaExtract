@@ -2,6 +2,7 @@
 #include <Shlwapi.h>
 
 #include "BatchExtractorUI.h"
+#include "BatchIpc.h"
 
 #pragma comment(lib, "shlwapi.lib")
 
@@ -26,21 +27,41 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             wchar_t* dllName = ::PathFindFileNameW(moduleFullPath);
             memcpy(dllName, CoreDllNameW, sizeof(CoreDllNameW));
 
+            g_Startup.ModuleInstance = hModule;
+            wchar_t pipeName[256]{};
+            const DWORD pipeLength = ::GetEnvironmentVariableW(
+                BatchIpc::PipeEnvironment, pipeName, _countof(pipeName));
+            if (pipeLength > 0 && pipeLength < _countof(pipeName))
+            {
+                g_Startup.BatchPipe.assign(pipeName, pipeLength);
+                // Only this process uses the endpoint.
+                ::SetEnvironmentVariableW(BatchIpc::PipeEnvironment, nullptr);
+            }
+            const bool managed = !g_Startup.BatchPipe.empty();
             HMODULE coreBase = ::LoadLibraryW(moduleFullPath);
+            g_Startup.Api.Module = coreBase;
             if (!coreBase)
             {
-                ::MessageBoxW(nullptr, L"CxdecExtractor.dll 加载失败", L"错误", MB_OK);
-                break;
+                g_Startup.StartupError = L"CxdecExtractor.dll 加载失败";
             }
-
-            g_Startup.ModuleInstance = hModule;
-            g_Startup.Api.Module = coreBase;
-            g_Startup.Api.ExtractPackageEx = (tExtractPackageExProc)::GetProcAddress(coreBase, "ExtractPackageEx");
-            g_Startup.Api.SetExtractProgressCallback = (tSetExtractProgressCallbackProc)::GetProcAddress(coreBase, "SetExtractProgressCallback");
-
-            if (!g_Startup.Api.ExtractPackageEx || !g_Startup.Api.SetExtractProgressCallback)
+            else
             {
-                ::MessageBoxW(nullptr, L"CxdecExtractor.dll 缺少批量解包接口", L"错误", MB_OK);
+                g_Startup.Api.ExtractPackageEx = (tExtractPackageExProc)::GetProcAddress(coreBase, "ExtractPackageEx");
+                g_Startup.Api.SetExtractProgressCallback = (tSetExtractProgressCallbackProc)::GetProcAddress(coreBase, "SetExtractProgressCallback");
+                if (managed)
+                {
+                    g_Startup.Api.ExtractPackageManaged = (tExtractPackageManagedProc)::GetProcAddress(coreBase, "ExtractPackageManaged");
+                    g_Startup.Api.GetBatchExtractorReady = (tGetBatchExtractorReadyProc)::GetProcAddress(coreBase, "GetBatchExtractorReady");
+                    if (!g_Startup.Api.ExtractPackageManaged || !g_Startup.Api.GetBatchExtractorReady ||
+                        !g_Startup.Api.SetExtractProgressCallback)
+                        g_Startup.StartupError = L"CxdecExtractor.dll 版本不匹配，请使用同一发行包中的完整组件。";
+                }
+                else if (!g_Startup.Api.ExtractPackageEx || !g_Startup.Api.SetExtractProgressCallback)
+                    g_Startup.StartupError = L"CxdecExtractor.dll 缺少批量解包接口";
+            }
+            if (g_Startup.StartupError && !managed)
+            {
+                ::MessageBoxW(nullptr, g_Startup.StartupError, L"错误", MB_OK);
                 break;
             }
 

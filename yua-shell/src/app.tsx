@@ -1,7 +1,6 @@
 import { useEffect, useRef, type DragEvent } from "react";
 import { BookOpen, Hammer, Home, Info, Minus, Search, Settings, Square, X } from "lucide-react";
 import { fmtInt } from "./lib/format";
-import { targetInteractionBusy } from "./lib/interaction";
 import { LogDrawer, OverlayRoot } from "./overlays/overlays";
 import { AboutScreen, HomeScreen, LibraryScreen, MakeScreen } from "./screens/screens";
 import { useStore } from "./store";
@@ -59,24 +58,20 @@ export function App() {
     { id: "about", label: t.tabs.about, icon: Info },
   ];
 
-  const interactionBusy = targetInteractionBusy({
-    jobStatus: s.job.status,
-    restoreTasks: s.restoreTasks,
-  });
-
   const onDrop = (e: DragEvent) => {
     e.preventDefault();
     s.set({ dropping: false });
-    if (interactionBusy) return;
-    const file = [...e.dataTransfer.files][0];
-    const path = (file as File & { path?: string }).path || file?.name;
-    if (!path) return;
-    if (path.toLowerCase().endsWith(".xp3")) {
+    if (s.interactionBusy) return;
+    const files = [...e.dataTransfer.files];
+    const archives = files.filter((file) => /\.xp3$/i.test(file.name));
+    if (archives.length) {
       s.openOverlay("batch");
-      s.send({ type: "enqueueXp3", names: [...e.dataTransfer.files].map((f) => f.name) });
-    } else {
-      s.send({ type: "setTarget", path });
+      s.send({ type: "enqueueXp3", names: archives.map((file) => file.name), fromDrop: true }, archives);
+      return;
     }
+    const file = files[0] as (File & { path?: string }) | undefined;
+    const path = file?.path || file?.name;
+    if (path) s.send({ type: "setTarget", path });
   };
 
   const gameName = s.workspace.exe
@@ -108,7 +103,7 @@ export function App() {
     <div
       className="desk"
       data-dropping={s.dropping}
-      onDragOver={(e) => { e.preventDefault(); if (!interactionBusy) s.set({ dropping: true }); }}
+      onDragOver={(e) => { e.preventDefault(); if (!s.interactionBusy) s.set({ dropping: true }); }}
       onDragLeave={() => s.set({ dropping: false })}
       onDrop={onDrop}
     >
@@ -146,11 +141,13 @@ export function App() {
                 key={tab.id}
                 className="nav-btn"
                 role="tab"
+                aria-label={t.tabs[tab.id]}
+                title={t.tabs[tab.id]}
                 aria-selected={s.tab === tab.id}
                 onClick={() => s.set({ tab: tab.id })}
               >
                 <tab.icon size={14} aria-hidden />
-                {tab.label}
+                <span>{tab.label}</span>
               </button>
             ))}
           </nav>
@@ -161,8 +158,8 @@ export function App() {
             <span className="ghost-label">{t.search}</span>
             <span className="kbd" aria-hidden>Ctrl+K</span>
           </button>
-          <button className="icon-btn" aria-label={t.settings} onClick={() => s.openOverlay("settings")}>
-            <Settings size={16} />
+          <button className="icon-btn" aria-label={t.settings} title={t.settings} onClick={() => s.openOverlay("settings")}>
+            <Settings size={16} aria-hidden />
           </button>
           <div className="win-ctrls">
             <button
@@ -237,7 +234,7 @@ async function applyShot(name: string, s: ReturnType<typeof useStore>) {
   s.send({ type: "cleanDirs" });
   await wait(30);
   if (name !== "library-empty") {
-    s.set({ selectedPublisher: "Wamsoft", selectedTitle: "星夜回廊" });
+    s.send({ type: "selectExtension", publisher: "Wamsoft", title: "星夜回廊" });
     s.send({ type: "refreshLibrary" });
     await wait(30);
   }
@@ -250,7 +247,6 @@ async function applyShot(name: string, s: ReturnType<typeof useStore>) {
       break;
     case "home-running":
       s.send({ type: "browseExe" });
-      s.set({ mode: "classic" });
       s.send({ type: "setMode", mode: "classic" });
       s.send({ type: "runStep", step: 1 });
       await wait(400);
@@ -311,11 +307,11 @@ async function applyShot(name: string, s: ReturnType<typeof useStore>) {
       s.send({ type: "browseExe" });
       s.set({ overlays: { batch: true } });
       s.send({ type: "enqueueXp3", names: ["data.xp3", "patch.xp3", "voice.xp3"] });
-      s.send({ type: "startBatch", outputDir: "Extractor_Output", threads: 4 });
+      s.send({ type: "startBatch", outputDir: "" });
       await wait(500);
       break;
     case "batch-empty":
-      s.set({ overlays: { batch: true }, batchTasks: [] });
+      s.set({ overlays: { batch: true }, batch: { state: "idle", tasks: [], stats: { total: 0, batch: 0, batchTotal: 0, running: 0, done: 0, failed: 0 } } });
       break;
     case "online-update":
       s.set({ overlays: { online: true } });
@@ -340,7 +336,6 @@ async function applyShot(name: string, s: ReturnType<typeof useStore>) {
       break;
     case "restore-after-extract":
       s.send({ type: "browseExe" });
-      s.set({ mode: "classic" });
       s.send({ type: "setMode", mode: "classic" });
       s.send({ type: "runStep", step: 1 });
       await wait(450);

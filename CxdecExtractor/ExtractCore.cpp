@@ -10,6 +10,7 @@
 
 #include <cstdarg>
 #include <algorithm>
+#include <cstdint>
 #include <new>
 
 namespace
@@ -19,6 +20,75 @@ namespace
     constexpr unsigned long long kMaxRawFileBytes = 1ull * 1024ull * 1024ull * 1024ull;
     // 文本解密分支的输出上限：正常 krkr 文本远小于它。
     constexpr unsigned long long kMaxTextBytes = 64ull * 1024ull * 1024ull;
+
+    class OutputDirectoryLock
+    {
+    public:
+        OutputDirectoryLock() = default;
+        OutputDirectoryLock(const OutputDirectoryLock&) = delete;
+        OutputDirectoryLock& operator=(const OutputDirectoryLock&) = delete;
+
+        ~OutputDirectoryLock()
+        {
+            if (handle_)
+            {
+                ::ReleaseMutex(handle_);
+                ::CloseHandle(handle_);
+            }
+        }
+
+        bool TryAcquire(const std::wstring& directory, std::wstring& detail)
+        {
+            std::wstring identity;
+            if (!PathSafety::TryResolveExistingIdentity(directory, identity, &detail))
+            {
+                detail = L"无法锁定解包输出目录：" + detail;
+                return false;
+            }
+
+            // 命名对象区分大小写。路径用系统无关的大小写规则折叠，再哈希为短名称。
+            const int length = static_cast<int>(identity.size());
+            const int upperLength = ::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE,
+                                                     identity.data(), length, nullptr, 0, nullptr, nullptr, 0);
+            std::wstring upperCase(upperLength, L'\0');
+            if (!upperLength || ::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, identity.data(), length,
+                                                 upperCase.data(), upperLength, nullptr, nullptr, 0) != upperLength)
+            {
+                detail = L"无法规范化解包输出目录：" + directory;
+                return false;
+            }
+            uint64_t hash = 14695981039346656037ull;
+            for (const wchar_t ch : upperCase)
+            {
+                hash ^= static_cast<uint64_t>(ch);
+                hash *= 1099511628211ull;
+            }
+            wchar_t name[64]{};
+            ::swprintf_s(name, L"Global\\YuaExtract.Output.%016llX", static_cast<unsigned long long>(hash));
+
+            // 创建时同时取得所有权。已存在就立即拒绝，避免同一个线程从回调重入时再取到锁。
+            ::SetLastError(ERROR_SUCCESS);
+            HANDLE lock = ::CreateMutexExW(nullptr, name, CREATE_MUTEX_INITIAL_OWNER, MUTEX_MODIFY_STATE);
+            const DWORD error = ::GetLastError();
+            if (!lock)
+            {
+                detail = L"无法锁定解包输出目录：" + directory + L" | " + Win32Error::DescribeCode(error);
+                return false;
+            }
+            if (error == ERROR_ALREADY_EXISTS)
+            {
+                ::CloseHandle(lock);
+                detail = L"另一个解包任务正在使用同一输出目录，请稍后重试：" + directory;
+                return false;
+            }
+
+            handle_ = lock;
+            return true;
+        }
+
+    private:
+        HANDLE handle_ = nullptr;
+    };
 
     // TVP 同时支持绝对路径和相对 app path，这里先做一个轻量判断，
     // 后续再统一交给 TVP 的标准化逻辑处理。
@@ -115,13 +185,30 @@ namespace Engine
         return this->ExtractPackageTo(packageFileName, this->mExtractDirectoryPath, taskId);
     }
 
-    bool ExtractCore::ExtractPackageTo(const std::wstring& packagePath, const std::wstring& outputDirectory, unsigned int taskId)
+    bool ExtractCore::ExtractPackageTo(const std::wstring& packagePath, const std::wstring& outputDirectory,
+                                       unsigned int taskId, HANDLE cancelEvent, bool* cancelled)
 	{
         // 外部 UI 依赖状态回调驱动列表和总进度，因此整个流程会分阶段汇报状态。
         std::wstring packageDisplayName = Path::GetFileName(packagePath);
         if (packageDisplayName.empty())
         {
             packageDisplayName = packagePath;
+        }
+
+        const auto stopRequested = [cancelEvent]() {
+            return cancelEvent && ::WaitForSingleObject(cancelEvent, 0) == WAIT_OBJECT_0;
+        };
+        const auto reportCancelled = [&](unsigned int current, unsigned int total) {
+            if (cancelled)
+                *cancelled = true;
+            this->WriteLog(L"Extract Cancelled: %s (%u/%u)", packageDisplayName.c_str(), current, total);
+            this->NotifyProgress(taskId, packagePath, ExtractTaskCancelled, current, total,
+                                 L"已停止解包，保留已输出的文件");
+        };
+        if (stopRequested())
+        {
+            reportCancelled(0, 0);
+            return false;
         }
 
         this->NotifyProgress(taskId, packagePath, ExtractTaskPreparing, 0u, 0u, L"准备解包");
@@ -145,6 +232,11 @@ namespace Engine
 
 		std::vector<FileEntry> entries = std::vector<FileEntry>();
 		this->GetEntries(tjsXp3PackagePath, entries);
+        if (stopRequested())
+        {
+            reportCancelled(0, static_cast<unsigned int>(entries.size()));
+            return false;
+        }
 		if (entries.empty())
 		{
             const std::wstring detail = L"请选择正确的XP3封包";
@@ -164,6 +256,22 @@ namespace Engine
                 Win32Error::FailureLine(L"CreateDirectory", effectiveOutputDirectory, createError);
             this->WriteLogLevel(Log::Level::Error, L"Extract Failed: %s | %s", packageDisplayName.c_str(), failure.c_str());
             this->NotifyProgress(taskId, packagePath, ExtractTaskFailed, 0u, 0u, failure);
+            return false;
+        }
+
+        // 旧窗口与批量任务都走这里。锁保持到 .alst 和所有资源文件都关闭。
+        OutputDirectoryLock outputLock;
+        std::wstring lockDetail;
+        if (!outputLock.TryAcquire(effectiveOutputDirectory, lockDetail))
+        {
+            this->WriteLogLevel(Log::Level::Error, L"Extract Failed: %s | %s",
+                                packageDisplayName.c_str(), lockDetail.c_str());
+            this->NotifyProgress(taskId, packagePath, ExtractTaskFailed, 0u, 0u, lockDetail);
+            return false;
+        }
+        if (stopRequested())
+        {
+            reportCancelled(0, static_cast<unsigned int>(entries.size()));
             return false;
         }
 
@@ -230,6 +338,12 @@ namespace Engine
 
         for (unsigned int index = 0u; index < totalCount; ++index)
         {
+            if (stopRequested())
+            {
+                fileTable.Close();
+                reportCancelled(index, totalCount);
+                return false;
+            }
             FileEntry& entry = entries[index];
 
             // 纯哈希封包没有明文路径，输出结构只能按 hash 目录还原。

@@ -985,11 +985,12 @@ namespace Bridge
         }
         std::vector<std::pair<std::string, std::string>> patch;
         const std::wstring what = reason ? reason : L"";
-        if (what.empty() || what == L"tab")
+        // 页签和日志栏由壳管理，只有原生界面的显式切换才通知壳。
+        if (what == L"tab")
         {
             patch.emplace_back("tab", JsonString(ToWide(TabIdText(context.ActiveTab))));
         }
-        if (what.empty() || what == L"logOpen")
+        if (what == L"logOpen")
         {
             patch.emplace_back("logOpen", JsonBool(context.LogVisible));
         }
@@ -1687,36 +1688,7 @@ namespace Bridge
 
     // ---------- 请求分发（UI 线程） ----------
 
-    // 批量解包的任务列表来自「刚刚交给解包窗口的那批文件名」。进度归解包窗口所有，
-    // 主界面只知道"已排队"，所以 status/progress 如实报 queued/0，不编造百分比。
-    std::string BatchSnapshotJson(const std::vector<std::wstring>& names)
-    {
-        std::vector<std::string> tasks;
-        for (size_t index = 0; index < names.size(); ++index)
-        {
-            tasks.push_back(JsonObject({
-                { "id", JsonString(Host::Format(L"xp3-%u", static_cast<unsigned int>(index + 1))) },
-                { "file", JsonString(names[index]) },
-                { "status", JsonString(L"queued") },
-                { "progress", JsonNumber(0) },
-                { "detail", JsonString(L"已交给解包窗口排队") },
-                { "size", JsonString(L"") },
-            }));
-        }
-        return JsonObject({
-            { "type", JsonString(L"batch") },
-            { "tasks", JsonArray(tasks) },
-            { "stats",
-              JsonObject({
-                  { "total", JsonNumber(static_cast<long long>(names.size())) },
-                  { "batch", JsonNumber(0) },
-                  { "batchTotal", JsonNumber(static_cast<long long>(names.size())) },
-                  { "running", JsonNumber(0) },
-                  { "done", JsonNumber(0) },
-                  { "failed", JsonNumber(0) },
-              }) },
-        });
-    }
+#include "YuaBatchBridge.inl"
 
     std::wstring TrimWhitespace(std::wstring value)
     {
@@ -1827,13 +1799,42 @@ namespace Bridge
         }
     }
 
-    void HandleRequest(UiContext& context, const JsonValue& document)
+    void HandleRequest(UiContext& context, const JsonValue& document,
+                       const std::vector<std::wstring>& droppedFiles = {})
     {
         const std::wstring type = document.MemberText("type");
 
+        const bool setMode = type == L"setMode";
+        const bool selectExtension = type == L"selectExtension";
+        if ((setMode || selectExtension) && TargetChangeBusy(context))
+        {
+            NotifyToast(L"warn", L"当前操作仍在运行", L"请等待操作结束后再切换模式或选择扩展集。");
+            NotifyUi(context, setMode ? L"mode" : L"selection");
+            if (context.Batch.Busy())
+            {
+                PollBatch(context, true);
+            }
+            return;
+        }
+        if (context.Batch.Busy() && BatchConflictingRequest(type))
+        {
+            NotifyToast(L"warn", L"批量提取仍在运行", L"请先停止并等待当前任务结束。");
+            PollBatch(context, true);
+            return;
+        }
+        if (context.Batch.Busy() && type == L"cancelJob")
+        {
+            context.Batch.Cancel();
+            PollBatch(context, true);
+            return;
+        }
         if (type == L"ready")
         {
+            // 首次加载或页面重载后，旧页面和握手前的快照都不能作为去重依据。
+            S().lastWorkspace.clear();
+            S().lastLibrary.clear();
             Emit(HelloJson(context));
+            PollBatch(context, true);
             NotifyWorkspace(context);
             NotifyLibrary(context);
             NotifyUi(context, nullptr);
@@ -1913,7 +1914,7 @@ namespace Bridge
             Host::LogLine(Log::Level::Info, L"[YuaExtract] 目标游戏：" + path);
             return;
         }
-        if (type == L"setMode")
+        if (setMode)
         {
             const std::wstring mode = document.MemberText("mode");
             if (mode == L"extension")
@@ -1931,10 +1932,11 @@ namespace Bridge
             else
             {
                 NotifyToast(L"error", L"模式无效", L"setMode 只接受 extension / studio / classic。");
+                NotifyUi(context, L"mode");
             }
             return;
         }
-        if (type == L"selectExtension")
+        if (selectExtension)
         {
             const std::wstring publisher = document.MemberText("publisher");
             const std::wstring title = document.MemberText("title");
@@ -1944,7 +1946,6 @@ namespace Bridge
             RefreshLibrary(context);
             context.RenderedOverview.clear();
             UpdateOverview(context);
-            NotifyUi(context, L"selection");
             return;
         }
         if (type == L"runStep")
@@ -2395,61 +2396,30 @@ namespace Bridge
                         L"主界面不持有游戏进程句柄，关闭游戏 / 清空文件请在注入的收集窗口里执行。");
             return;
         }
-        if (type == L"enqueueXp3" || type == L"startBatch")
+        if (type == L"enqueueXp3")
         {
-            std::vector<std::wstring> queued;
-            const JsonValue* names = document.Member("names");
-            if (names != nullptr && names->kind == JsonValue::Kind::Array)
+            const JsonValue* fromDrop = document.Member("fromDrop");
+            const bool dropped = fromDrop && fromDrop->kind == JsonValue::Kind::Bool && fromDrop->boolean;
+            std::vector<std::wstring> paths = dropped ? droppedFiles : PickBatchFiles(context);
+            if (paths.empty())
             {
-                for (const auto& item : names->items)
-                {
-                    if (item.kind == JsonValue::Kind::String)
-                    {
-                        queued.push_back(ToWide(item.text));
-                    }
-                }
+                if (dropped) NotifyToast(L"warn", L"未取得文件路径", L"请点击选择封包，使用原生多选窗口。");
+                return;
             }
-            if (type == L"enqueueXp3" && queued.empty())
-            {
-                wchar_t fileBuffer[4096]{};
-                OPENFILENAMEW ofn{};
-                ofn.lStructSize = sizeof(ofn);
-                ofn.hwndOwner = context.Window;
-                ofn.lpstrFilter = L"XP3 封包 (*.xp3)\0*.xp3\0所有文件 (*.*)\0*.*\0";
-                ofn.lpstrFile = fileBuffer;
-                ofn.nMaxFile = _countof(fileBuffer);
-                ofn.lpstrInitialDir = context.Paths.GameDir.empty() ? nullptr : context.Paths.GameDir.c_str();
-                ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-                if (::GetOpenFileNameW(&ofn) && fileBuffer[0] != L'\0')
-                {
-                    queued.push_back(FileLabel(fileBuffer));
-                }
-                else
-                {
-                    return;
-                }
-            }
-            if (!queued.empty())
-            {
-                std::wstring listed;
-                for (const std::wstring& name : queued)
-                {
-                    listed += (listed.empty() ? L"" : L", ") + name;
-                }
-                Host::LogLine(Log::Level::Info, L"[YuaExtract] 待排队 XP3：" + listed);
-                Emit(BatchSnapshotJson(queued));
-            }
-            if (type == L"startBatch")
-            {
-                OnStep1(context);
-                NotifyOverlay(L"batch", true);
-                Emit(JobJson(L"extract", L"running", 0.05, L"已启动解包界面，等待排队", std::wstring()));
-            }
+            std::wstring error;
+            if (!context.Batch.AddFiles(paths, error)) NotifyToast(L"error", L"无法加入封包", error.c_str());
+            PollBatch(context, true);
+            return;
+        }
+        if (type == L"startBatch")
+        {
+            StartBatch(context, TrimWhitespace(document.MemberText("outputDir")));
             return;
         }
         if (type == L"stopBatch")
         {
-            NotifyToast(L"warn", L"请在解包窗口里停止", L"批量解包运行在游戏进程内，主界面无法直接停止它。");
+            context.Batch.Cancel();
+            PollBatch(context, true);
             return;
         }
         if (type == L"openLegacy")
@@ -3139,7 +3109,8 @@ namespace Bridge
             } requestScope(state.context->InWebViewRequest);
             try
             {
-                HandleRequest(*state.context, document);
+                const auto droppedFiles = type == L"enqueueXp3" ? DroppedBatchFiles(args) : std::vector<std::wstring>();
+                HandleRequest(*state.context, document, droppedFiles);
             }
             catch (...)
             {

@@ -1,6 +1,7 @@
 import type { Theme } from "../types";
 
 export type Rgb = [number, number, number];
+export type InkMode = "auto" | "custom";
 
 const WHITE: Rgb = [255, 255, 255];
 const BLACK: Rgb = [0, 0, 0];
@@ -12,10 +13,8 @@ const PANEL: Record<Theme, Rgb> = { light: [255, 255, 255], dark: [28, 27, 31] }
 export const DEFAULT_ACCENT_HEX = "#d4537e";
 export const INK_LIGHT = "#1f1d23";
 export const INK_DARK = "#ebeaee";
-// Earlier builds saved their stock ink colours into prefs. Treat those (and the
-// current stock pair) as "follow the theme" so toggling dark mode from anywhere,
-// including the command palette, never leaves dark text on a dark background.
-const AUTO_INK = new Set(["#2a2440", "#ece6f2", INK_LIGHT, INK_DARK]);
+// Earlier versions saved their default colours without recording the mode.
+const LEGACY_DEFAULT_INK = new Set(["#2a2440", "#ece6f2", INK_LIGHT, INK_DARK]);
 
 export function parseHex(hex: string, fallback: Rgb = DEFAULT_ACCENT): Rgb {
   const raw = hex.trim().replace(/^#/, "");
@@ -48,10 +47,22 @@ export function contrast(a: Rgb, b: Rgb) {
   return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
 }
 
-export function effectiveInk(theme: Theme, ink: string) {
-  const v = ink.trim().toLowerCase();
-  if (!/^#[0-9a-f]{6}$/.test(v) || AUTO_INK.has(v)) return theme === "dark" ? INK_DARK : INK_LIGHT;
-  return v;
+function normalizeInk(ink: unknown) {
+  const value = typeof ink === "string" ? ink.trim().toLowerCase() : "";
+  return /^#[0-9a-f]{6}$/.test(value) ? value : undefined;
+}
+
+export function readInkPreference(mode: unknown, value: unknown): { inkMode: InkMode; ink: string } {
+  const ink = normalizeInk(value);
+  if (ink && (mode === "custom" || (mode === undefined && !LEGACY_DEFAULT_INK.has(ink)))) {
+    return { inkMode: "custom", ink };
+  }
+  return { inkMode: "auto", ink: INK_LIGHT };
+}
+
+export function effectiveInk(theme: Theme, mode: InkMode, ink: string) {
+  const custom = mode === "custom" ? normalizeInk(ink) : undefined;
+  return custom ?? (theme === "dark" ? INK_DARK : INK_LIGHT);
 }
 
 /**

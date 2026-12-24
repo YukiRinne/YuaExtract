@@ -1,13 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, type ReactNode } from "react";
 import { createHostBridge, nextReqId, type HostBridge } from "./bridge";
-import { DEFAULT_ACCENT_HEX, INK_LIGHT, accentFill, accentText, effectiveInk, parseHex, toCss } from "./lib/color";
+import { DEFAULT_ACCENT_HEX, INK_LIGHT, accentFill, accentText, effectiveInk, parseHex, readInkPreference, toCss, type InkMode } from "./lib/color";
+import { targetInteractionBusy } from "./lib/interaction";
 import { messages, type Messages } from "./i18n";
 import type {
-  BatchStats,
+  BatchSnapshot,
   ConfirmSpec,
   DownloadSource,
   ExtractMode,
-  ExtractTask,
   ExtensionEntry,
   HostEvent,
   HostInfo,
@@ -36,6 +36,7 @@ export interface UiState {
   locale: Locale;
   theme: Theme;
   accent: string;
+  inkMode: InkMode;
   ink: string;
   tab: TabId;
   mode: ExtractMode;
@@ -51,6 +52,7 @@ export interface UiState {
   toasts: ToastItem[];
   overlays: Partial<Record<OverlayId, boolean>>;
   job: { kind: string; status: string; progress: number; text: string; error?: string };
+  restoreError?: string;
   restoreTasks: RestoreTask[];
   restoreStats: RestoreStats;
   mining?: string;
@@ -64,8 +66,8 @@ export interface UiState {
     fileTotal: number;
     lines: { dir: string[]; file: string[] };
   };
-  batchTasks: ExtractTask[];
-  batchStats: BatchStats;
+  batch: BatchSnapshot;
+  batchOutputOverride: string;
   remotes: RemoteExtension[];
   remoteBase: string;
   remoteError?: string;
@@ -116,6 +118,7 @@ const initial: UiState = {
   locale: "zh",
   theme: "light",
   accent: DEFAULT_ACCENT_HEX,
+  inkMode: "auto",
   ink: INK_LIGHT,
   tab: "home",
   mode: "classic",
@@ -141,8 +144,12 @@ const initial: UiState = {
     running: false, uptime: 0, pid: 0, dirHit: 0, dirTotal: 0, fileHit: 0, fileTotal: 0,
     lines: { dir: [], file: [] },
   },
-  batchTasks: [],
-  batchStats: { total: 0, batch: 0, batchTotal: 0, running: 0, done: 0, failed: 0 },
+  batch: {
+    state: "idle",
+    tasks: [],
+    stats: { total: 0, batch: 0, batchTotal: 0, running: 0, done: 0, failed: 0 },
+  },
+  batchOutputOverride: "",
   remotes: [],
   remoteBase: "",
   downloadSources: [
@@ -201,33 +208,27 @@ function reducer(state: UiState, action: Action): UiState {
       };
     case "workspace":
       return { ...state, workspace: ev.workspace };
-    case "library": {
-      // 宿主重扫库后，旧选择可能已经不存在（安装/删除/改名）。保留仍然有效的选择，
-      // 否则落到第一份，避免界面出现「库有内容但详情空着」的悬空状态。
-      const entries = ev.entries;
-      const stillThere = entries.some(
-        (e) => e.publisher === state.selectedPublisher && e.title === state.selectedTitle,
-      );
-      if (stillThere) return { ...state, library: entries };
-      const first = entries[0];
-      return {
-        ...state,
-        library: entries,
-        selectedPublisher: first?.publisher ?? null,
-        selectedTitle: first?.title ?? null,
-      };
-    }
+    case "library":
+      // Selection comes from the host's uiSync receipt, including after a rescan.
+      return { ...state, library: ev.entries };
     case "remoteIndex":
       return { ...state, remotes: ev.items, remoteBase: ev.base, remoteError: ev.error, lastAction: ev.error ? `索引失败：${ev.error}` : `索引拉取成功：共 ${ev.items.length} 条` };
     case "downloadSources":
       return { ...state, downloadSources: ev.sources };
-    case "job":
+    case "job": {
+      let restoreError = state.restoreError;
+      if (ev.kind === "restore") {
+        if (ev.status === "error") restoreError = ev.error || ev.text;
+        else if (ev.status === "running" || ev.status === "success") restoreError = undefined;
+      }
       return {
         ...state,
         job: { kind: ev.kind, status: ev.status, progress: ev.progress, text: ev.text, error: ev.error },
+        restoreError,
         lastAction: ev.text || state.lastAction,
         dryRunNote: ev.kind === "dry-run" && ev.status === "success" ? ev.text : state.dryRunNote,
       };
+    }
     case "log": {
       const recent = state.logs.slice(-4);
       if (recent.some((x) => x.message === ev.entry.message && x.source === ev.entry.source && x.level === ev.entry.level)) {
@@ -244,8 +245,13 @@ function reducer(state: UiState, action: Action): UiState {
       return { ...state, restoreTasks: ev.tasks, restoreStats: ev.stats, mining: ev.mining };
     case "collect":
       return { ...state, collect: ev };
-    case "batch":
-      return { ...state, batchTasks: ev.tasks, batchStats: ev.stats };
+    case "batch": {
+      const { tasks, stats, busy, sessionId, batchId, error, outputDir } = ev;
+      return {
+        ...state,
+        batch: { tasks, stats, busy, sessionId, batchId, error, outputDir, state: ev.state ?? (stats.running > 0 ? "running" : "idle") },
+      };
+    }
     case "selfCheck":
       return { ...state, selfCheck: ev.items };
     case "notes":
@@ -271,8 +277,13 @@ function reducer(state: UiState, action: Action): UiState {
           },
         },
       };
-    case "uiSync":
-      return { ...state, ...ev.patch };
+    case "uiSync": {
+      // Explicit navigation arrives as a single field. Older hosts also send
+      // the Win32 tab and log drawer state in unrelated business snapshots.
+      if (Object.keys(ev.patch).length === 1) return { ...state, ...ev.patch };
+      const { tab, logOpen, ...patch } = ev.patch;
+      return { ...state, ...patch };
+    }
     default:
       return state;
   }
@@ -280,7 +291,8 @@ function reducer(state: UiState, action: Action): UiState {
 
 interface Store extends UiState {
   t: Messages;
-  send: (msg: HostPayload) => void;
+  interactionBusy: boolean;
+  send: (msg: HostPayload, files?: File[]) => void;
   set: (patch: Partial<UiState>) => void;
   openOverlay: (id: OverlayId, open?: boolean) => void;
   dismissToast: (id: number) => void;
@@ -304,7 +316,7 @@ function withSavedPrefs(base: UiState): UiState {
       theme: prefs.theme === "dark" || prefs.theme === "light" ? prefs.theme : base.theme,
       locale: prefs.locale === "en" || prefs.locale === "zh" ? prefs.locale : base.locale,
       accent: typeof prefs.accent === "string" ? prefs.accent : base.accent,
-      ink: typeof prefs.ink === "string" ? prefs.ink : base.ink,
+      ...readInkPreference(prefs.inkMode, prefs.ink),
     };
   } catch {
     return base;
@@ -326,15 +338,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     root.style.setProperty("--accent-fill", toCss(fill));
     root.style.setProperty("--accent-on", toCss(on));
     root.style.setProperty("--accent-text", toCss(accentText(accent, state.theme)));
-    root.style.setProperty("--ink", effectiveInk(state.theme, state.ink));
-  }, [state.theme, state.locale, state.accent, state.ink]);
+    root.style.setProperty("--ink", effectiveInk(state.theme, state.inkMode, state.ink));
+  }, [state.theme, state.locale, state.accent, state.inkMode, state.ink]);
 
   useEffect(() => {
-    const { theme, locale, accent, ink } = state;
+    const { theme, locale, accent, inkMode, ink } = state;
     try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify({ theme, locale, accent, ink }));
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ theme, locale, accent, inkMode, ink }));
     } catch { /* Preferences remain usable for this run if storage is unavailable. */ }
-  }, [state.theme, state.locale, state.accent, state.ink]);
+  }, [state.theme, state.locale, state.accent, state.inkMode, state.ink]);
 
   useEffect(() => {
     if (!bridgeRef) bridgeRef = createHostBridge();
@@ -343,9 +355,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return unsub;
   }, []);
 
-  const send = useCallback((msg: HostPayload) => {
+  const send = useCallback((msg: HostPayload, files?: File[]) => {
     if (!bridgeRef) bridgeRef = createHostBridge();
-    bridgeRef.post(Object.assign({ id: nextReqId() }, msg) as HostRequest);
+    bridgeRef.post(Object.assign({ id: nextReqId() }, msg) as HostRequest, files);
   }, []);
 
   const set = useCallback((patch: Partial<UiState>) => dispatch({ type: "patch", patch }), []);
@@ -382,6 +394,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const value = useMemo<Store>(() => ({
     ...state,
     t: messages(state.locale),
+    interactionBusy: targetInteractionBusy({
+      jobStatus: state.job.status,
+      restoreTasks: state.restoreTasks,
+      batch: state.batch,
+    }),
     send,
     set,
     openOverlay,

@@ -1,13 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
-  Activity, ArchiveRestore, ArrowUpRight, Check, ChevronRight, Database, FileTerminal,
+  Activity, ArchiveRestore, ArrowUpRight, Check, ChevronRight, Database, FileArchive, FileTerminal,
   FolderOpen, FolderOutput, HelpCircle, Library, LoaderCircle, Lock, MoreHorizontal, RefreshCw, Search,
   Trash2, Upload, Wrench, X, CloudDownload, Pencil, FlaskConical, Download,
 } from "lucide-react";
 import { fmtInt, fmtPct, midTrunc } from "../lib/format";
 import { DEFAULT_ACCENT_HEX, INK_LIGHT, effectiveInk } from "../lib/color";
-import { targetInteractionBusy } from "../lib/interaction";
 import { localizeText, type Messages } from "../i18n";
 import { ChipFilter, Meter, ModeSeg, NeoToggle, PageFrame, PathLine, StatusWord, reduced } from "../ui/widgets";
 import { DropArt, Ring } from "../ui/desk";
@@ -113,16 +112,13 @@ export function HomeScreen() {
     const textOk = !qq || e.title.toLowerCase().includes(qq) || e.publisher.toLowerCase().includes(qq);
     return pubOk && textOk;
   });
-  const setMode = (mode: ExtractMode) => { s.set({ mode }); s.send({ type: "setMode", mode }); };
+  const setMode = (mode: ExtractMode) => s.send({ type: "setMode", mode });
   const helpText = s.mode === "extension"
     ? t.helpExt
     : s.mode === "studio"
       ? t.studioSoon
       : t.helpClassic;
-  const interactionBusy = targetInteractionBusy({
-    jobStatus: s.job.status,
-    restoreTasks: s.restoreTasks,
-  });
+  const { interactionBusy } = s;
   const jobLive = s.job.status === "running" || s.job.status === "cancelling";
 
   return (
@@ -132,16 +128,6 @@ export function HomeScreen() {
           className={`sketch drop-stage${w.exe ? "" : " empty"}`}
           data-hot={s.dropping}
           onClick={() => { if (!w.exe && !interactionBusy) s.send({ type: "browseExe" }); }}
-          onDragOver={(e) => { e.preventDefault(); if (!interactionBusy) s.set({ dropping: true }); }}
-          onDragLeave={() => s.set({ dropping: false })}
-          onDrop={(e) => {
-            e.preventDefault();
-            s.set({ dropping: false });
-            if (interactionBusy) return;
-            const file = [...e.dataTransfer.files][0];
-            const path = (file as File & { path?: string })?.path || file?.name;
-            if (path) s.send({ type: "setTarget", path: path.toLowerCase().endsWith(".exe") ? path : `${path}` });
-          }}
           role="button"
           tabIndex={interactionBusy ? -1 : 0}
           aria-disabled={interactionBusy}
@@ -187,9 +173,9 @@ export function HomeScreen() {
             <ChipFilter
               items={pubs}
               selected={s.selectedPublisher}
+              disabled={interactionBusy}
               onSelect={(id) => {
                 const first = s.library.find((e) => e.publisher === id);
-                s.set({ selectedPublisher: id, selectedTitle: first?.title ?? null });
                 s.send({ type: "selectExtension", publisher: id, title: first?.title ?? null });
               }}
             />
@@ -199,11 +185,9 @@ export function HomeScreen() {
                   <motion.li key={e.id} initial={reduced() ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.16 }}>
                     <button
                       className="title-item"
+                      disabled={interactionBusy}
                       aria-selected={e.title === s.selectedTitle && e.publisher === s.selectedPublisher}
-                      onClick={() => {
-                        s.set({ selectedPublisher: e.publisher, selectedTitle: e.title });
-                        s.send({ type: "selectExtension", publisher: e.publisher, title: e.title });
-                      }}
+                      onClick={() => s.send({ type: "selectExtension", publisher: e.publisher, title: e.title })}
                     >
                       <span>
                         <b>{e.title}</b>
@@ -342,6 +326,9 @@ export function HomeScreen() {
           <button className="btn dock-btn" onClick={() => s.openOverlay("legacy")} title={t.legacyTitle} aria-label={t.legacyTitle}>
             <Wrench size={14} /><span>{t.legacyShort}</span>
           </button>
+          <button className="btn dock-btn" onClick={() => s.openOverlay("batch")}>
+            <FileArchive size={14} aria-hidden /><span>{t.batchShort}</span>
+          </button>
         </div>
       </aside>
     </>
@@ -478,9 +465,9 @@ export function LibraryScreen() {
       <ChipFilter
         items={pubs}
         selected={s.selectedPublisher}
+        disabled={s.interactionBusy}
         onSelect={(id) => {
           const first = s.library.find((e) => e.publisher === id);
-          s.set({ selectedPublisher: id, selectedTitle: first?.title ?? null });
           s.send({ type: "selectExtension", publisher: id, title: first?.title ?? null });
         }}
       />
@@ -499,11 +486,9 @@ export function LibraryScreen() {
                 <li key={e.id}>
                   <button
                     className="title-item"
+                    disabled={s.interactionBusy}
                     aria-selected={e.title === s.selectedTitle && e.publisher === s.selectedPublisher}
-                    onClick={() => {
-                      s.set({ selectedPublisher: e.publisher, selectedTitle: e.title });
-                      s.send({ type: "selectExtension", publisher: e.publisher, title: e.title });
-                    }}
+                    onClick={() => s.send({ type: "selectExtension", publisher: e.publisher, title: e.title })}
                   >
                     <span>
                       <b>{e.title} {remote?.status === "update" && <span className="badge warn">{t.remoteUpdate}</span>}</b>
@@ -619,9 +604,9 @@ export function SettingsScreen() {
   const zh = s.locale === "zh";
   const accentId = useId();
   const inkId = useId();
-  const ink = effectiveInk(s.theme, s.ink);
-  // Ink is "auto" (follows the theme) until the user picks a colour of their own.
-  const customInk = ink !== effectiveInk(s.theme, INK_LIGHT);
+  const ink = effectiveInk(s.theme, s.inkMode, s.ink);
+  const followTheme = s.inkMode === "auto";
+  const resetInk = () => s.set({ inkMode: "auto", ink: INK_LIGHT });
   const customAccent = s.accent.trim().toLowerCase() !== DEFAULT_ACCENT_HEX;
   const resetLabel = zh ? "恢复默认" : "Reset";
   return (
@@ -638,10 +623,14 @@ export function SettingsScreen() {
           </span>
         </div>
         <div className="set-row">
-          <label htmlFor={inkId}>{zh ? "正文颜色" : "Text"}</label>
+          <label htmlFor={inkId}>{s.t.inkColor}</label>
           <span className="row">
-            {customInk && <button type="button" className="ghost" onClick={() => s.set({ ink: INK_LIGHT })}>{resetLabel}</button>}
-            <input id={inkId} type="color" value={ink} onChange={(e) => s.set({ ink: e.target.value })} />
+            {!followTheme && <button type="button" className="ghost" onClick={resetInk}>{resetLabel}</button>}
+            <button type="button" className="chip" aria-pressed={followTheme} onClick={() => {
+              if (followTheme) s.set({ inkMode: "custom", ink });
+              else resetInk();
+            }}>{s.t.inkFollowTheme}</button>
+            <input id={inkId} type="color" value={ink} onChange={(e) => s.set({ inkMode: "custom", ink: e.target.value })} />
           </span>
         </div>
       </div>

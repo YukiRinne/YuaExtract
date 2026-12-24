@@ -2471,15 +2471,41 @@ namespace
     //
     // 注入失败时**仍然让游戏跑起来**（与上游一致）：游戏本身没问题，失败的只是"模块没进去"，
     // 怎么提示交给调用方。返回 false 时 errorOut 是给用户看的原因，细节在日志里。
-    bool StartGameAndInjectDll(HWND owner, const std::wstring& injectDllFullPath, std::wstring& errorOut)
+    bool StartGameAndInjectDll(HWND owner, const std::wstring& injectDllFullPath, std::wstring& errorOut,
+                              const std::wstring& batchPipe = std::wstring(), HANDLE* childProcess = nullptr)
     {
         errorOut.clear();
+        if (childProcess) *childProcess = nullptr;
+
+        // The endpoint belongs only to this launch, never to the loader's global environment.
+        std::vector<wchar_t> environment;
+        if (!batchPipe.empty())
+        {
+            LPWCH inherited = ::GetEnvironmentStringsW();
+            if (!inherited)
+            {
+                errorOut = L"无法读取子进程环境。";
+                return false;
+            }
+            for (const wchar_t* item = inherited; *item; item += ::wcslen(item) + 1)
+            {
+                if (::_wcsnicmp(item, L"YUA_BATCH_PIPE=", 15) != 0)
+                    environment.insert(environment.end(), item, item + ::wcslen(item) + 1);
+            }
+            ::FreeEnvironmentStringsW(inherited);
+            const std::wstring endpoint = L"YUA_BATCH_PIPE=" + batchPipe;
+            environment.insert(environment.end(), endpoint.begin(), endpoint.end());
+            environment.push_back(L'\0');
+            environment.push_back(L'\0');
+        }
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
 
-        if (!CreateProcessW(g_KrkrExeFullPath.c_str(), NULL, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL,
+        if (!CreateProcessW(g_KrkrExeFullPath.c_str(), NULL, NULL, NULL, FALSE,
+                            CREATE_SUSPENDED | (environment.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT),
+                            environment.empty() ? nullptr : environment.data(),
                             g_KrkrExeDirectory.c_str(), &si, &pi))
         {
             LoaderLogFailure(L"CreateProcess", g_KrkrExeFullPath);
@@ -2595,7 +2621,8 @@ namespace
             return false;
         }
         ::CloseHandle(pi.hThread);
-        ::CloseHandle(pi.hProcess);
+        if (childProcess) *childProcess = pi.hProcess;
+        else ::CloseHandle(pi.hProcess);
         return true;
     }
 }
@@ -2906,7 +2933,8 @@ namespace Host
     }
 
     bool LaunchGameWithModule(HWND owner, const std::wstring& dllFileName,
-                              const std::wstring& runtimeHashTargetDirectory, std::wstring& error)
+                              const std::wstring& runtimeHashTargetDirectory, std::wstring& error,
+                              const std::wstring& batchPipe, HANDLE* childProcess)
     {
         UNREFERENCED_PARAMETER(owner);
 
@@ -2943,7 +2971,7 @@ namespace Host
                       .c_str());
 
         std::wstring failure;
-        const bool injected = StartGameAndInjectDll(owner, dllPath, failure);
+        const bool injected = StartGameAndInjectDll(owner, dllPath, failure, batchPipe, childProcess);
 
         // 环境变量是给子进程继承用的，注入完成就得清掉：不清的话后面从本进程再起的
         // 任何子进程都会继承这个开关（原版功能窗口的"运行时恢复"就会变成只收集）。

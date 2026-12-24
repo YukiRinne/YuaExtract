@@ -88,32 +88,30 @@ CxdecExtractordll/
 
 ## 从源码构建
 
-需要 Visual Studio 2022 或 Build Tools，安装「使用 C++ 的桌面开发」、MSVC v143 与 Windows 10 SDK。多数项目使用 C++20，Repacker / CLI 保留 C++17；zlib 与 Detours 源码已包含在仓库中。
+需要 PowerShell 7、Node.js 22，以及安装了「使用 C++ 的桌面开发」、MSVC v143 和 Windows 10 SDK 的 Visual Studio 2022 或 Build Tools。
 
 ```powershell
 git clone https://github.com/YukiRinne/YuaExtract.git
 cd YuaExtract
 
-# 如使用完整 Visual Studio，请按实际安装位置调整路径。
-$msbuild = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe'
-& $msbuild YuaExtract.sln /t:Rebuild /p:Configuration=Release /p:Platform=x86 /m /v:minimal /nologo
-if ($LASTEXITCODE -ne 0) { throw 'Release 构建失败' }
+.\scripts\build.ps1 -Configuration Release -InstallFrontend
 ```
 
-构建前端壳并同步至输出目录：
+构建前请正常关闭正在使用这些模块的工具与测试程序，避免文件占用。脚本重新构建前端和 Win32 原生程序，并在 `Release\v<版本>\` 生成 `app\`、`YuaExtract-v<版本>.zip` 和逐文件校验清单 `artifact-manifest.json`。版本定义在 `Common\ProductVersion.h`。调试构建传 `-Configuration Debug`，输出位于 `Debug\`。
+
+同版本重新打包前，脚本会按旧清单检查文件。若在 `app/` 中保存过设置、扩展集或其他个人文件，脚本会保留原目录并提示先迁出这些数据。建议把日常使用的程序解压到独立目录。
+
+GitHub Actions 使用同一脚本构建 Release 和 Debug，并提供工作流产物。推送与产品版本一致的 `v*` 标签时要求工作树干净。重试会核对标签所指提交与已有附件的 SHA-256，仅补齐缺少的附件。若同名附件内容不同，保留线上文件并报告冲突。
+
+### 原生回归测试
+
+在 Windows 上安装 Visual Studio 2022 或 Build Tools 的「使用 C++ 的桌面开发」工作负载（含 MSVC v143 x86 和 Windows SDK），然后从仓库根目录运行。
 
 ```powershell
-Push-Location yua-shell
-npm ci
-npm run build
-Pop-Location
-New-Item -ItemType Directory -Path Release\shell -Force | Out-Null
-Copy-Item -Path yua-shell\dist\* -Destination Release\shell -Recurse -Force
+powershell -File tests/native/run.ps1
 ```
 
-构建前请正常关闭正在使用这些模块的工具与测试程序，避免文件占用。产物位于 `Release\YuaExtract.exe`、`Release\shell\` 与 `Release\CxdecExtractordll\`；调试构建将配置改为 `Debug`，输出位于 `Debug\`。
-
-GitHub Actions 在 `main` 更新时构建 Release / Debug 并提供工作流产物。**源码推送不等于发布新版 Releases**；仓库的发行流程由 `v*` 标签触发。
+脚本在临时目录重新编译测试，覆盖宿主会话、子进程管道、解包取消与同目录争用，以及旧还原窗口的停止和清队列行为。测试使用合成数据。真实游戏中的 TVP 初始化和 XP3 解包仍需用兼容游戏验证。
 
 ## 代码结构
 

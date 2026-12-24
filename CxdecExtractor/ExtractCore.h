@@ -153,7 +153,8 @@ namespace Engine
 		bool ExtractPackage(const std::wstring& packageFileName, unsigned int taskId = 0u);
         // 使用指定输出目录解包
         // packagePath：封包路径；outputDirectory：输出目录；taskId：任务编号
-        bool ExtractPackageTo(const std::wstring& packagePath, const std::wstring& outputDirectory, unsigned int taskId);
+        bool ExtractPackageTo(const std::wstring& packagePath, const std::wstring& outputDirectory,
+                              unsigned int taskId, HANDLE cancelEvent = nullptr, bool* cancelled = nullptr);
 
 	private:
 		// 获取Hxv4文件表

@@ -96,3 +96,26 @@ extern "C" __declspec(dllexport) void WINAPI SetExtractProgressCallback(Engine::
         });
 }
 
+extern "C" __declspec(dllexport) BOOL WINAPI GetBatchExtractorReady()
+{
+    const auto* app = Engine::Application::GetInstance();
+    return app && app->IsBatchExtractorReady() ? TRUE : FALSE;
+}
+
+extern "C" __declspec(dllexport) Engine::ManagedExtractResult WINAPI ExtractPackageManaged(
+    const wchar_t* packagePath, const wchar_t* outputDirectory, unsigned int taskId, HANDLE cancelEvent)
+{
+    bool cancelled = false;
+    const bool ok = ExportGuard::Run(
+        [](const std::string&) {},
+        [&]() -> bool {
+            auto* app = Engine::Application::GetInstance();
+            return packagePath && app && app->IsBatchExtractorReady() &&
+                app->GetExtractor()->ExtractPackageTo(packagePath, outputDirectory ? outputDirectory : L"",
+                                                       taskId, cancelEvent, &cancelled);
+        });
+    if (cancelled)
+        return Engine::ManagedExtractResult::Cancelled;
+    return ok ? Engine::ManagedExtractResult::Success : Engine::ManagedExtractResult::Failed;
+}
+
