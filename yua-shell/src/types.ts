@@ -150,7 +150,22 @@ export interface WorkspaceSnapshot {
 
 export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
-type HostRequestMessage =
+export type DraftMeta = Pick<ExtensionEntry, "publisher" | "title" | "contributor" | "version" | "date" | "comment">;
+
+export interface HostUiState {
+  mode: ExtractMode;
+  selectedPublisher: string | null;
+  selectedTitle: string | null;
+  sourceOverride: string;
+  testOverride: string;
+  lastAction: string;
+  dryRunNote: string;
+  draftMeta: DraftMeta;
+}
+
+export type UiSyncPatch = Partial<HostUiState & { tab: TabId; logOpen: boolean }>;
+
+export type HostCommand =
   | { id: string; type: "ready" }
   | { id: string; type: "browseExe" }
   | { id: string; type: "setTarget"; path: string }
@@ -164,7 +179,7 @@ type HostRequestMessage =
   | { id: string; type: "cleanDirs" }
   | { id: string; type: "cancelJob" }
   | { id: string; type: "generateSet" }
-  | { id: string; type: "saveMeta"; meta: Partial<ExtensionEntry> }
+  | { id: string; type: "saveMeta"; meta: Partial<DraftMeta> }
   | { id: string; type: "dryRunSet" }
   | { id: string; type: "installSet" }
   | { id: string; type: "openDraftDir" }
@@ -199,12 +214,10 @@ type HostRequestMessage =
       force?: boolean;
     };
 
-/** Distributes over the request union so every message keeps its own discriminant. */
-type WithProtocolVersion<T> = T extends unknown ? T & { protocolVersion?: 1 } : never;
-
-/** Every request the shell sends carries the host protocol version. */
-export type HostRequest = WithProtocolVersion<HostRequestMessage>;
-export type HostPayload = DistributiveOmit<HostRequest, "id">;
+/** Components send payloads. Both transports add the same version to the command. */
+export type HostPayload = DistributiveOmit<HostCommand, "id">;
+export const PROTOCOL_VERSION = 1;
+export type HostRequest = HostCommand & { protocolVersion: typeof PROTOCOL_VERSION };
 
 export interface RestoreOptions {
   outputDir: string;
@@ -222,11 +235,11 @@ export type HostEvent =
   | { type: "job"; kind: JobKind; status: JobStatus; progress: number; text: string; error?: string }
   | { type: "log"; entry: Omit<LogEntry, "id"> }
   | { type: "toast"; level: LogLevel; title: string; body: string }
-  | { type: "restoreTasks"; tasks: RestoreTask[]; stats: RestoreStats; mining?: string }
+  | { type: "restoreTasks"; tasks: RestoreTask[]; stats: RestoreStats; mining?: string | null }
   | { type: "collect"; running: boolean; uptime: number; pid: number; dirHit: number; dirTotal: number; fileHit: number; fileTotal: number; lines: { dir: string[]; file: string[] } }
   | ({ type: "batch" } & Omit<BatchSnapshot, "state"> & { state?: BatchState })
   | { type: "selfCheck"; items: SelfCheckItem[] }
-  | { type: "notes"; text: string }
+  | ({ type: "notes"; text: string } & Partial<Pick<DraftMeta, "contributor" | "version" | "date" | "comment">>)
   | { type: "picked"; kind: "exe" | "source" | "test" | "output"; path: string }
   | { type: "overlayHint"; overlay: OverlayId; open: boolean }
   | {
@@ -238,28 +251,7 @@ export type HostEvent =
       cancel: string;
       danger?: boolean;
     }
-  | {
-      type: "uiSync";
-      patch: Partial<{
-        tab: TabId;
-        logOpen: boolean;
-        mode: ExtractMode;
-        selectedPublisher: string | null;
-        selectedTitle: string | null;
-        sourceOverride: string;
-        testOverride: string;
-        lastAction: string;
-        dryRunNote: string;
-        draftMeta: {
-          publisher: string;
-          title: string;
-          contributor: string;
-          version: string;
-          date: string;
-          comment: string;
-        };
-      }>;
-    };
+  | { type: "uiSync"; patch: UiSyncPatch };
 
 export interface RestoreStats {
   total: number;

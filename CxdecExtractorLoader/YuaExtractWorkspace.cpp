@@ -244,8 +244,7 @@ WorkspacePaths BuildWorkspace(const std::wstring& gameExePath)
     return paths;
 }
 
-DirProbe ProbeDirectory(const std::wstring& directory, bool deep,
-                        const std::function<bool()>& cancelRequested)
+DirProbe ProbeDirectoryPresence(const std::wstring& directory)
 {
     DirProbe probe;
     const DWORD rootAttributes = ::GetFileAttributesW(directory.c_str());
@@ -258,6 +257,22 @@ DirProbe ProbeDirectory(const std::wstring& directory, bool deep,
     {
         // 根目录本身是 junction/symlink 时，FindFirst 会直接枚举链接目标 —— 只挡子目录不够。
         probe.error = L"探测根目录是重解析点（junction / symlink），拒绝递归：" + directory;
+    }
+    return probe;
+}
+
+DirProbe ProbeDirectory(const std::wstring& directory, bool deep,
+                        const std::function<bool()>& cancelRequested)
+{
+    if (cancelRequested && cancelRequested())
+    {
+        DirProbe cancelled;
+        cancelled.cancelled = true;
+        return cancelled;
+    }
+    DirProbe probe = ProbeDirectoryPresence(directory);
+    if (!probe.exists || !probe.error.empty())
+    {
         return probe;
     }
 

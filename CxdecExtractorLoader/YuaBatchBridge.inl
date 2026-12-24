@@ -72,7 +72,7 @@
         picker.lpstrFilter = L"XP3 封包 (*.xp3)\0*.xp3\0\0";
         picker.lpstrFile = buffer.data();
         picker.nMaxFile = static_cast<DWORD>(buffer.size());
-        picker.lpstrInitialDir = context.Paths.GameDir.empty() ? nullptr : context.Paths.GameDir.c_str();
+        picker.lpstrInitialDir = context.Workspace.Paths.GameDir.empty() ? nullptr : context.Workspace.Paths.GameDir.c_str();
         picker.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if (!::GetOpenFileNameW(&picker))
         {
@@ -95,12 +95,12 @@
         if (RequireTarget(context).empty()) { PollBatch(context, true); return; }
         if (!Host::ModuleExists(L"CxdecExtractorUI.dll"))
         { NotifyToast(L"error", L"缺少模块", Host::ModuleMissingHint(L"CxdecExtractorUI.dll").c_str()); return; }
-        std::wstring output = requestedOutput.empty() ? context.Paths.ExtractDir : requestedOutput;
+        std::wstring output = requestedOutput.empty() ? context.Workspace.Paths.ExtractDir : requestedOutput;
         if (!BatchHost::AbsolutePath(output))
         {
             if (output.find(L':') != std::wstring::npos)
             { NotifyToast(L"error", L"输出目录无效", L"请使用绝对路径或相对于游戏目录的路径。"); return; }
-            output = JoinPath(context.Paths.GameDir, output);
+            output = JoinPath(context.Workspace.Paths.GameDir, output);
         }
         output = BatchHost::FullPath(output);
         const DWORD attrs = output.empty() ? INVALID_FILE_ATTRIBUTES : ::GetFileAttributesW(output.c_str());
@@ -109,7 +109,7 @@
         if (!EnsureTargetReadyForLaunch(context)) { PollBatch(context, true); return; }
         bool launch = false;
         std::wstring error;
-        if (!context.Batch.Begin(context.ExePath, output, launch, error))
+        if (!context.Batch.Begin(context.Workspace.Paths.GameExe, output, launch, error))
         { NotifyToast(L"error", L"无法开始批量提取", error.c_str()); return; }
         ::SetTimer(context.Window, kBatchPollTimerId, 100, nullptr);
         PollBatch(context, true);

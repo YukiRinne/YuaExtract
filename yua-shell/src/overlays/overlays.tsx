@@ -8,7 +8,7 @@ import { Ring } from "../ui/desk";
 import { SettingsScreen } from "../screens/screens";
 import { localizeText } from "../i18n";
 import { useStore } from "../store";
-import type { DownloadSource, OverlayId, RestoreOptions } from "../types";
+import type { DownloadSource, DraftMeta, OverlayId, RestoreOptions } from "../types";
 
 export function OverlayRoot() {
   const s = useStore();
@@ -18,7 +18,7 @@ export function OverlayRoot() {
       {s.overlays.collect && <CollectOverlay />}
       {s.overlays.batch && <BatchOverlay />}
       {s.overlays.online && <OnlineOverlay />}
-      {s.overlays.meta && <MetaOverlay />}
+      {s.overlays.meta && <MetaOverlay key={s.workspace.workspace} />}
       {s.overlays.legacy && <LegacyOverlay />}
       {s.overlays.notes && <NotesOverlay />}
       {s.overlays.settings && <SettingsOverlay />}
@@ -605,24 +605,18 @@ function OnlineOverlay() {
 function MetaOverlay() {
   const s = useStore();
   const t = s.t;
-  const [meta, setMeta] = useState({
+  // A refreshed host snapshot can populate untouched fields while local edits,
+  // including an intentionally empty string, belong to this workspace's form.
+  const [edits, setEdits] = useState<Partial<DraftMeta>>({});
+  const meta: DraftMeta = {
     publisher: s.draftMeta.publisher || s.selectedPublisher || "",
     title: s.draftMeta.title || s.workspace.title || s.selectedTitle || "",
     contributor: s.draftMeta.contributor || "",
     version: s.draftMeta.version || "1.0.0",
     date: s.draftMeta.date || new Date().toISOString().slice(0, 10),
     comment: s.draftMeta.comment || "",
-  });
-  useEffect(() => {
-    setMeta((prev) => ({
-      publisher: s.draftMeta.publisher || prev.publisher || s.selectedPublisher || "",
-      title: s.draftMeta.title || prev.title || s.workspace.title || s.selectedTitle || "",
-      contributor: s.draftMeta.contributor || prev.contributor || "",
-      version: s.draftMeta.version || prev.version || "1.0.0",
-      date: s.draftMeta.date || prev.date || new Date().toISOString().slice(0, 10),
-      comment: s.draftMeta.comment || prev.comment || "",
-    }));
-  }, [s.draftMeta, s.selectedPublisher, s.selectedTitle, s.workspace.title]);
+    ...edits,
+  };
   return (
     <Frame
       id="meta"
@@ -645,10 +639,10 @@ function MetaOverlay() {
         {(["publisher", "title", "contributor", "version", "date"] as const).map((k) => (
           <label key={k}>
             {k === "publisher" ? t.publisher : k === "title" ? t.title : k === "contributor" ? t.contributor : k === "version" ? t.version : t.date}
-            <input className="field" value={meta[k]} onChange={(e) => setMeta({ ...meta, [k]: e.target.value })} />
+            <input className="field" value={meta[k]} onChange={(e) => setEdits({ ...edits, [k]: e.target.value })} />
           </label>
         ))}
-        <label>{t.comment}<textarea className="field" rows={4} value={meta.comment} onChange={(e) => setMeta({ ...meta, comment: e.target.value })} /></label>
+        <label>{t.comment}<textarea className="field" rows={4} value={meta.comment} onChange={(e) => setEdits({ ...edits, comment: e.target.value })} /></label>
       </div>
     </Frame>
   );

@@ -1,4 +1,4 @@
-import { emitHostEvent } from "../bridge";
+import { emitHostEvent, PROTOCOL_VERSION } from "../bridge";
 import { isBatchActive } from "../lib/interaction";
 import type {
   BatchState,
@@ -8,6 +8,9 @@ import type {
   ExtractTask,
   HostInfo,
   HostRequest,
+  HostUiState,
+  JobKind,
+  JobStatus,
   RemoteExtension,
   RestoreOptions,
   RestoreTask,
@@ -118,10 +121,6 @@ function toast(level: "debug" | "info" | "warn" | "error", title: string, body: 
   emitHostEvent({ type: "toast", level, title, body });
 }
 
-function job(kind: Parameters<typeof emitHostEvent>[0] extends never ? never : any, status: any, progress: number, text: string, error?: string) {
-  emitHostEvent({ type: "job", kind, status, progress, text, error });
-}
-
 export function attachMockBackend() {
   window.__YUA_MOCK__ = true;
   let library = seedLibrary.map((e) => ({ ...e }));
@@ -130,6 +129,8 @@ export function attachMockBackend() {
   let selected = { publisher: "Wamsoft", title: "星夜回廊" };
   let sourceOverride = "";
   let testOverride = "";
+  let lastAction = "";
+  let dryRunNote = "";
   let downloadSources: DownloadSource[] = [...(info.downloadSources ?? [])];
   let meta = {
     publisher: "Wamsoft",
@@ -168,24 +169,44 @@ export function attachMockBackend() {
     return id;
   };
 
+  function job(kind: JobKind, status: JobStatus, progress: number, text: string, error?: string) {
+    if (kind === "generate-set" || kind === "install-set" || kind === "dry-run") lastAction = text;
+    if (kind === "dry-run" && status === "success") dryRunNote = text;
+    emitHostEvent({ type: "job", kind, status, progress, text, error });
+  }
+
   const pushWs = () => emitHostEvent({ type: "workspace", workspace: { ...workspace } });
-  const pushSelection = () => emitHostEvent({
-    type: "uiSync",
-    patch: { selectedPublisher: selected.publisher || null, selectedTitle: selected.title || null },
-  });
+  const selection = () => ({ selectedPublisher: selected.publisher || null, selectedTitle: selected.title || null });
+  const pushUi = () => {
+    const patch: HostUiState = {
+      mode, ...selection(), sourceOverride, testOverride, lastAction, dryRunNote, draftMeta: { ...meta },
+    };
+    emitHostEvent({ type: "uiSync", patch });
+  };
   const pushLib = () => {
     emitHostEvent({ type: "library", entries: library.map((e) => ({ ...e })) });
-    pushSelection();
+    pushUi();
   };
 
   const applyExe = (path: string) => {
     const name = path.split(/[/\\]/).pop() ?? path;
     const dir = path.replace(/[/\\][^/\\]+$/, "");
-    workspace = {
+    if (!path || dir.toLowerCase() !== workspace.workspace?.toLowerCase()) {
+      sourceOverride = "";
+      testOverride = "";
+      lastAction = "";
+      dryRunNote = "";
+      const today = new Date();
+      const date = [today.getFullYear(), today.getMonth() + 1, today.getDate()]
+        .map((part) => String(part).padStart(2, "0")).join("-");
+      meta = { publisher: "", title: name.replace(/\.exe$/i, ""), contributor: "", version: "", date, comment: "" };
+      workspace = emptyWorkspace();
+    }
+    if (path) workspace = {
       ...workspace,
       exe: path,
       title: name.replace(/\.exe$/i, ""),
-      publisher: selected.publisher,
+      publisher: selected.publisher || null,
       workspace: dir,
       extractDir: `${dir}\\Extractor_Output`,
       hashDir: `${dir}\\StringHashDumper_Output`,
@@ -193,39 +214,42 @@ export function attachMockBackend() {
       reportPath: `${dir}\\Restored_Extractor_Output\\RestoreReport.txt`,
       staticHashDir: `${dir}\\StaticHash_Output`,
     };
-    log("info", "YuaExtract", `目标游戏：${path}`);
     pushWs();
+    emitHostEvent({ type: "picked", kind: "exe", path });
+    pushUi();
   };
 
   window.addEventListener("yua-host-request", ((ev: CustomEvent<HostRequest>) => {
-    handle(ev.detail);
+    const request = ev.detail;
+    if (request?.protocolVersion !== PROTOCOL_VERSION || typeof request.id !== "string" ||
+        !request.id.length || request.id.length > 64) return;
+    if (new TextEncoder().encode(JSON.stringify(request)).length > 262144) return;
+    handle(request);
   }) as EventListener);
 
   function handle(req: HostRequest) {
     if (isBatchActive(batchState) && (req.type === "setMode" || req.type === "selectExtension")) {
       toast("warn", "批量任务仍在运行", "请先等待当前任务结束。");
       if (req.type === "setMode") emitHostEvent({ type: "uiSync", patch: { mode } });
-      else pushSelection();
+      else emitHostEvent({ type: "uiSync", patch: selection() });
       pushBatch();
       return;
     }
     switch (req.type) {
       case "ready":
-        emitHostEvent({ type: "hello", info });
+        emitHostEvent({ type: "hello", info: { ...info, downloadSources } });
+        pushBatch();
         pushWs();
         pushLib();
-        pushBatch();
-        emitHostEvent({ type: "uiSync", patch: { mode } });
         log("info", "YuaExtract", "WebView 壳已就绪（mock 后端）。");
         break;
       case "browseExe":
         applyExe("D:\\Games\\星夜回廊\\星夜回廊.exe");
-        emitHostEvent({ type: "picked", kind: "exe", path: workspace.exe! });
         note("已选择目标", workspace.exe!);
         break;
       case "setTarget":
-        applyExe(req.path);
-        note("已选择目标", req.path);
+        applyExe(req.path.trim());
+        note(workspace.exe ? "已选择目标" : "已清空目标", workspace.exe ?? "");
         break;
       case "setMode":
         mode = req.mode;
@@ -243,7 +267,7 @@ export function attachMockBackend() {
           selected = { publisher: "", title: "" };
           workspace.publisher = null;
         }
-        pushSelection();
+        emitHostEvent({ type: "uiSync", patch: selection() });
         pushWs();
         break;
       case "runStep":
@@ -330,11 +354,11 @@ export function attachMockBackend() {
         break;
       }
       case "pickSourceDir":
-        sourceOverride = "D:\\Games\\星夜回廊\\StringHashDumper_Output";
+        sourceOverride = req.clear ? "" : "D:\\Games\\星夜回廊\\StringHashDumper_Output";
         emitHostEvent({ type: "picked", kind: "source", path: sourceOverride });
         break;
       case "pickTestDir":
-        testOverride = "D:\\Games\\星夜回廊\\Restored_Extractor_Output";
+        testOverride = req.clear ? "" : "D:\\Games\\星夜回廊\\Restored_Extractor_Output";
         emitHostEvent({ type: "picked", kind: "test", path: testOverride });
         break;
       case "refreshLibrary":
@@ -350,7 +374,9 @@ export function attachMockBackend() {
         const text = item
           ? `贡献者：${item.contributor}\n版本：${item.version}\n日期：${item.date}\n生成工具：YuaExtract 1.4.0\n\n${item.comment || "（这份档案没有写留言）"}`
           : "先在左侧选择会社与作品，然后点「扩展集留言」。";
-        emitHostEvent({ type: "notes", text });
+        emitHostEvent({
+          type: "notes", text, contributor: item?.contributor, version: item?.version, date: item?.date, comment: item?.comment,
+        });
         break;
       }
       case "fetchIndex":
@@ -454,8 +480,12 @@ export function attachMockBackend() {
         job("extract", "error", 0.42, "启动已中止（反篡改补丁流程未产出 _crack.exe）", "确认目标正确后可以再点一次本步骤重试。");
         toast("error", "启动已中止", "反篡改补丁流程未产出 _crack.exe");
         break;
-      default:
+      case "windowControl":
+      case "confirmReply":
+        // The browser demo has no native window or pending host confirmations.
         break;
+      default:
+        req satisfies never;
     }
   }
 
@@ -710,10 +740,11 @@ export function attachMockBackend() {
       tasks: batchTasks.map((task) => ({ ...task })),
       stats: batchStats(),
       state: batchState,
+      busy: isBatchActive(batchState),
       sessionId: "mock",
-      batchId: batchNumber ? String(batchNumber) : undefined,
-      error: batchError,
-      outputDir: batchOutputDir,
+      batchId: String(batchNumber),
+      error: batchError ?? "",
+      outputDir: batchOutputDir ?? "",
     });
   }
 
@@ -728,7 +759,7 @@ export function attachMockBackend() {
     };
   }
 
-  function simulateProgress(kind: any, text: string, steps: number, done: () => void) {
+  function simulateProgress(kind: JobKind, text: string, steps: number, done: () => void) {
     cancelFlag = false;
     let i = 0;
     job(kind, "running", 0.05, text);
@@ -755,10 +786,6 @@ export function attachMockBackend() {
     return info.logDir;
   }
 
-  // boot
-  emitHostEvent({ type: "hello", info });
-  pushWs();
-  pushLib();
 }
 
 function emptyWorkspace(): WorkspaceSnapshot {

@@ -8,6 +8,9 @@
 
 #include "YuaExtractMainWindow.h"
 
+#include "DesktopJob.h"
+#include "DesktopProtocol.h"
+#include "DesktopWorkspace.h"
 #include "ExtensionSet.h"
 #include "HashNameRestorer.h"
 #include "OnlineUpdate.h"
@@ -156,36 +159,10 @@ namespace
         DryRun = 3      // 测试当前扩展集（只读干跑）
     };
 
-    // 加载失败的细分直接用内核的 ExtensionSet::LoadFailure（ok=true 时恒为 None）。
-    // 早先这里按"解出了什么"自己猜（当时内核把"档案坏了"和"盐不同"都报成 Rejected）；
-    // 内核补上 failure 字段后改为读官方字段，猜法已删除。
-
-    // 概览「扩展集状态 → 归属校验」那一行的结论。
-    // 必须长期留在面板上：成功模态框一闪而过，"用户强行用了未校验的档案"这种事
-    // 事后翻概览/日志必须还能看出来（设计稿 §13.12）。
-    enum class LoadVerdict
-    {
-        NotLoaded = 0,
-        Verified = 1,   // 通过归属校验（exe 摘要命中 / 盐一致）
-        Unverified = 2, // 用户确认后放宽 allowUnverified 放行
-        Rejected = 3    // 明确拒绝加载
-    };
-
-    // 后台任务。生成 / 加载 / 干跑都可能跑几十秒，绝不能在界面线程里同步跑 ——
-    // 沿用 YuaRestoreWindow 挖掘线程的做法：起线程 → 投进度消息 → 回来读结论。
-    // 结果字段由任务线程写、界面线程在 kSetDoneMessage 里读，靠 Done 标志同步。
+    // SetJob 保存本轮输入与输出，DesktopJob 负责线程、进度和取消。
     struct SetJob
     {
         JobKind Kind = JobKind::None;
-        // 任务序号：进度 / 完成消息都带着它。旧任务的迟到消息绝不能落到下一轮任务上
-        //（用户取消后马上再点开始，队列里可能还压着上一轮的 kSetDoneMessage）。
-        unsigned int Id = 0;
-        HANDLE Thread = nullptr;
-        volatile LONG Cancel = 0;  // 1 = 用户点了取消
-        volatile LONG Done = 0;    // 1 = 线程体已跑完（结果字段此时已写完）
-        volatile LONG Percent = 0;
-        CRITICAL_SECTION Lock{};
-        bool LockReady = false;
         std::wstring Stage;
         std::wstring Error;
         bool Ok = false;
@@ -210,17 +187,8 @@ namespace
         ExtensionSet::StaticHashResult Static;
         ExtensionSet::DryRunResult DryRun;
         ExtensionSet::LoadResult Load;
+        DesktopJob Lifecycle;
     };
-
-    // 后台任务的私有消息（主窗口自己收，不跨窗口）：
-    //   kSetProgressMessage：进度与阶段文字在 SetJob 里，加锁读；
-    //   kSetDoneMessage：线程已把结果写进 SetJob 并置 Done。
-    constexpr UINT kSetProgressMessage = WM_APP + 0x5B0;
-    constexpr UINT kSetDoneMessage = WM_APP + 0x5B1;
-
-    // 「在线更新」弹窗自己的私有消息（弹窗的窗口过程自己收，与主窗口那两条互不相干）。
-    constexpr UINT kOnlineProgressMessage = WM_APP + 0x5C0;
-    constexpr UINT kOnlineDoneMessage = WM_APP + 0x5C1;
 
     // 「编辑扩展集信息」弹窗。不新增对话框资源（那要动 .rc / resource.h），
     // 这里注册一个自己的顶层窗口类，按图2 的字段手工建控件。
@@ -242,23 +210,10 @@ namespace
         Download = 2    // 下载 + 校验（**入库不在这里**，见 OnlineJobThreadProc 的注释）
     };
 
-    // 在线更新弹窗的后台任务。结果字段由任务线程写、界面线程在 kOnlineDoneMessage 里读，
-    // 靠 Done 标志同步 —— 与主窗口的 SetJob 同一手法。
-    //
-    // **为什么不复用 SetJob**：那个结构体的字段全是"扩展集生成 / 干跑"的结果，它的收尾
-    // 逻辑（OnJobDone）还会去写主窗口的概览、状态栏与归属结论。网络任务的失败口径与
-    // 那套毫无关系，混进同一个结构体只会让两边互相牵制（比如"下载失败"要往
-    // LastLoadVerdict 里写什么？没有答案）。手法照抄一份，比硬凑更省事。
+    // 网络结果由 UI 线程在 Lifecycle 确认 worker 已退出后读取。
     struct OnlineJob
     {
         OnlineJobKind Kind = OnlineJobKind::None;
-        unsigned int Id = 0;
-        HANDLE Thread = nullptr;
-        volatile LONG Cancel = 0;
-        volatile LONG Done = 0;
-        volatile LONG Percent = 0;
-        CRITICAL_SECTION Lock{};
-        bool LockReady = false;
         std::wstring Stage;
         std::wstring Error;
         bool Ok = false;
@@ -273,6 +228,7 @@ namespace
         Online::IndexResult Index;
         Online::DownloadResult Download;
         std::wstring VerifyDetail; // VerifyArchive 的结论原文（给确认框、状态栏与日志用）
+        DesktopJob Lifecycle;
     };
 
     constexpr wchar_t kWindowClass[] = L"YuaExtractMainWindow";
@@ -388,20 +344,9 @@ namespace
         HBRUSH LogBrush = nullptr;
         std::vector<CardBox> ActiveCards;
 
-        std::wstring ExePath;
-        WorkspacePaths Paths;
-
-        // 探测结果
-        DirProbe ExtractProbe;   // deep
-        DirProbe HashProbe;      // deep
-        DirProbe RestoreProbe;   // deep
-        bool ProbedDeep = false;
-
-        MappingSummary Mapping;
-
-        // 0 = 未开始；1/2/3 = 已经走到第几步
-        int Stage = 0;
-        std::wstring StageNote;
+        DesktopWorkspace Workspace;
+        WorkspaceProbeService Probes{LoadMappingSummary};
+        bool CheckRequested = false;
 
         // 步骤3 的还原窗口句柄（可能为 nullptr = 没开或已关闭）。
         // 还原本身跑在那个窗口自己的线程里，主界面不参与调度，只靠它的通报刷新概览。
@@ -426,19 +371,9 @@ namespace
 
         // ---- 扩展集（制作页签 + 模式1）----
         std::wstring LibraryRoot;        // 扩展集库根：<工具目录>\ExtensionLibrary
-        std::wstring DraftDir;           // <工作区>\ExtensionDraft
-        std::wstring DraftArchive;       // <草案>\rules.int
-        std::wstring StaticHashDir;      // <工作区>\StaticHash_Output（模式1 步骤1 的产物）
-        std::wstring SourceOverride;     // 采集来源覆盖（空 = 默认 Restored_Extractor_Output，只影响本次会话）
-        std::wstring TestSourceOverride; // 测试来源覆盖（空 = 跟随采集来源）
-        ExtensionSet::Meta Meta;         // 「编辑扩展集信息」的当前值，生成时写进档案
         std::wstring SelectedPublisher;
         std::wstring SelectedTitle;
         ExtensionSet::LibraryCatalog Catalog;
-        std::wstring MakeNote;        // 制作页签最近一次操作的结论
-        std::wstring LastGenerateNote;
-        std::wstring LastTestNote;
-        std::wstring LastStaticNote;
         // 「扩展集」页签最近一次操作的结论（刷新 / 打开目录 / 自检），显示在右侧「扩展集详情」里。
         std::wstring SetPageNote;
         // 最近一次「扩展集留言」读出的内容（OnSetShowNote 成功时填，失败时清空）。
@@ -454,25 +389,14 @@ namespace
         // 详情面板会被反复重绘（切页签、改窗口大小、定时器），自检要读盘 + 解档案，不能当重绘副作用。
         std::vector<SelfCheckItem> SelfCheck;
         bool HasSelfCheck = false;
-        // 最近一次扩展集加载的**归属结论**（内核 LoadResult::matchNote 原文）。
-        // 概览面板要长期显示它：成功模态框一闪而过，事后翻概览/日志必须能看出
-        // "这次到底是 exe 摘要命中，还是用户强行用了未校验的档案"（设计稿 §13.12）。
-        std::wstring LastLoadNote;
-        LoadVerdict LastLoadVerdict = LoadVerdict::NotLoaded;
-        bool HasGenerate = false;
-        bool HasDryRun = false;
-        bool HasStatic = false;
-
         // 后台任务（生成 / 静态 Hash 表 / 干跑）。
         SetJob Job;
-        bool JobActive = false;
         // 用户已经确认关窗，但后台线程还没真正退出：此时保持窗口存活，
         // 由定时器轮询线程句柄，只有 WAIT_OBJECT_0 之后才销毁窗口。
         bool ClosePending = false;
-        unsigned int NextJobId = 0;
         // 正在走关闭流程（可能弹出还原窗口的二次确认，而确认框会泵消息并允许 WM_CLOSE 重入）。
         bool Closing = false;
-        // OnJobDone 里会弹结论框；模态框会继续派发本窗口的定时器消息。
+        // PollJob 里会弹结论框；模态框会继续派发本窗口的定时器消息。
         // 这个标志让关闭轮询在结论框还开着时不要销毁窗口。
         bool JobDoneUi = false;
         bool InWebViewRequest = false;
@@ -507,7 +431,8 @@ namespace
         void Resize(UiContext& context);
         void SyncPosition();
         void HandlePush(UiContext& context);
-        void HandleWork(UiContext& context, LPARAM parameter);
+        bool PollOnlineWork(UiContext& context, UINT_PTR timer);
+        bool TryStopOnlineWork(DWORD timeout = 0);
         void SetForcedLegacy(bool enabled);
         void NotifyWorkspace(UiContext& context);
         void NotifyLibrary(UiContext& context);
@@ -585,19 +510,6 @@ namespace
         }
     }
 
-    // 目标 exe 名去扩展名：图2 的「游戏名称」默认值（设计稿 §8.2）。
-    std::wstring ExeStem(const std::wstring& path)
-    {
-        const size_t slash = path.find_last_of(L"\\/");
-        std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
-        const size_t dot = name.find_last_of(L'.');
-        if (dot != std::wstring::npos && dot > 0)
-        {
-            name.resize(dot);
-        }
-        return name;
-    }
-
     std::wstring TodayText()
     {
         SYSTEMTIME time{};
@@ -605,21 +517,6 @@ namespace
         wchar_t buffer[32]{};
         ::swprintf_s(buffer, L"%04u-%02u-%02u", time.wYear, time.wMonth, time.wDay);
         return buffer;
-    }
-
-    // 工作区变了就重算三个扩展集路径（工作区 = 游戏目录，设计稿 §9）。
-    void RefreshSetPaths(UiContext& context)
-    {
-        if (context.Paths.GameDir.empty())
-        {
-            context.DraftDir.clear();
-            context.DraftArchive.clear();
-            context.StaticHashDir.clear();
-            return;
-        }
-        context.DraftDir = ExtensionSet::DefaultDraftDirectory(context.Paths.GameDir);
-        context.DraftArchive = ExtensionSet::DefaultArchivePath(context.Paths.GameDir);
-        context.StaticHashDir = ExtensionSet::DefaultStaticHashDirectory(context.Paths.GameDir);
     }
 
     bool FileExistsAt(const std::wstring& path)
@@ -830,25 +727,25 @@ namespace
     // 模式1 步骤1 的产物在不在：StaticHash_Output\StaticHash.lst。
     bool StaticHashReady(const UiContext& context)
     {
-        return FileExistsAt(JoinPath(context.StaticHashDir, ExtensionSet::kStaticHashFileName));
+        return FileExistsAt(JoinPath(context.Workspace.StaticHashDir, ExtensionSet::kStaticHashFileName));
     }
 
     // 采集来源：默认 Restored_Extractor_Output，「选择扩展集来源目录」可覆盖（只影响本次会话）。
     std::wstring EffectiveSourceDirectory(const UiContext& context)
     {
-        if (!context.SourceOverride.empty())
+        if (!context.Workspace.SourceOverride.empty())
         {
-            return context.SourceOverride;
+            return context.Workspace.SourceOverride;
         }
-        return context.Paths.RestoreDir;
+        return context.Workspace.Paths.RestoreDir;
     }
 
     // 测试来源：默认跟随采集来源。
     std::wstring EffectiveTestDirectory(const UiContext& context)
     {
-        if (!context.TestSourceOverride.empty())
+        if (!context.Workspace.TestSourceOverride.empty())
         {
-            return context.TestSourceOverride;
+            return context.Workspace.TestSourceOverride;
         }
         return EffectiveSourceDirectory(context);
     }
@@ -1503,7 +1400,7 @@ namespace
         {
             return L"「该会社合集撞新作」是二期预留功能，当前版本请改用「该作扩展集提取」或「传统动态模式」。";
         }
-        if (context.ExePath.empty())
+        if (context.Workspace.Paths.GameExe.empty())
         {
             return L"先选择目标游戏主程序（.exe）。";
         }
@@ -1517,27 +1414,27 @@ namespace
             {
                 return L"执行「步骤1：根据该作扩展集生成静态 Hash 表」——从扩展集离线展开映射，不启动游戏。";
             }
-            if (!context.ExtractProbe.exists)
+            if (!context.Workspace.ExtractProbe.exists)
             {
                 return L"执行「步骤2：提取动态 XP3 资源」——启动游戏后在解包窗口拖入 *.xp3。";
             }
-            if (!context.RestoreProbe.exists)
+            if (!context.Workspace.RestoreProbe.exists)
             {
                 return L"执行「步骤3：用静态 Hash 还原资源名」——用扩展集展开的静态表还原明文名。";
             }
             return L"模式1 三步已完成（全程没有跑游戏动态采集）。若还原率不理想："
                    L"多半是扩展集的目录覆盖不足（目录名只能来自动态采集），重跑步骤3 也补不出来。";
         }
-        if (!context.ExtractProbe.exists)
+        if (!context.Workspace.ExtractProbe.exists)
         {
             return L"执行「步骤1：提取动态 XP3 资源」——启动游戏后在解包窗口拖入 *.xp3。";
         }
-        if (!context.HashProbe.exists || (context.Mapping.directoryEntries == 0 &&
-                                          context.Mapping.fileNameEntries == 0))
+        if (!context.Workspace.HashProbe.exists || (context.Workspace.Mapping.directoryEntries == 0 &&
+                                          context.Workspace.Mapping.fileNameEntries == 0))
         {
             return L"执行「步骤2：加载动态Hash收集模块」——启动游戏后正常游玩，让资源加载路径尽量多地触发。";
         }
-        if (!context.RestoreProbe.exists)
+        if (!context.Workspace.RestoreProbe.exists)
         {
             return L"执行「步骤3：用动态Hash还原资源名」——把 Hash 目录/文件名还原成明文。";
         }
@@ -1547,7 +1444,7 @@ namespace
     std::wstring DescribeStage(const UiContext& context)
     {
         const std::wstring prefix = std::wstring(ModeName(context.Mode)) + L" · ";
-        switch (context.Stage)
+        switch (context.Workspace.Stage)
         {
             case 1:
                 return prefix + (context.Mode == ActiveMode::SetExtract ? L"已生成静态 Hash 表"
@@ -1574,7 +1471,7 @@ namespace
         }
         else if (context.Mode == ActiveMode::SetExtract)
         {
-            switch (context.Stage)
+            switch (context.Workspace.Stage)
             {
                 case 1:
                     AppendRun(runs,
@@ -1611,7 +1508,7 @@ namespace
         }
         else
         {
-            switch (context.Stage)
+            switch (context.Workspace.Stage)
             {
                 case 1:
                     AppendRun(runs,
@@ -1651,16 +1548,16 @@ namespace
         AppendSectionTitle(runs, L"当前任务");
         AppendRun(runs, L"模式：" + DescribeStage(context) + L"\r\n", kColorText, false);
         AppendRun(runs,
-                  L"目标游戏：" + (context.ExePath.empty() ? std::wstring(L"（未选择）") : context.ExePath) +
+                  L"目标游戏：" + (context.Workspace.Paths.GameExe.empty() ? std::wstring(L"（未选择）") : context.Workspace.Paths.GameExe) +
                       L"\r\n",
-                  context.ExePath.empty() ? kColorWarn : kColorText, false);
+                  context.Workspace.Paths.GameExe.empty() ? kColorWarn : kColorText, false);
         AppendRun(runs,
-                  L"工作区：" + (context.Paths.GameDir.empty() ? std::wstring(L"（未选择）") : context.Paths.GameDir) +
+                  L"工作区：" + (context.Workspace.Paths.GameDir.empty() ? std::wstring(L"（未选择）") : context.Workspace.Paths.GameDir) +
                       L"\r\n",
-                  context.Paths.GameDir.empty() ? kColorWarn : kColorText, false);
-        if (!context.StageNote.empty())
+                  context.Workspace.Paths.GameDir.empty() ? kColorWarn : kColorText, false);
+        if (!context.Workspace.StageNote.empty())
         {
-            AppendRun(runs, L"状态：" + context.StageNote + L"\r\n", kColorMuted, false);
+            AppendRun(runs, L"状态：" + context.Workspace.StageNote + L"\r\n", kColorMuted, false);
         }
         AppendRun(runs, L"\r\n", kColorText, false);
 
@@ -1694,7 +1591,7 @@ namespace
                 AppendRun(runs, L"静态 Hash 表：", kColorText, false);
                 if (StaticHashReady(context))
                 {
-                    AppendRun(runs, context.HasStatic ? context.LastStaticNote : std::wstring(L"已生成"), kColorOk,
+                    AppendRun(runs, context.Workspace.HasStatic ? context.Workspace.LastStaticNote : std::wstring(L"已生成"), kColorOk,
                               true);
                 }
                 else
@@ -1706,7 +1603,7 @@ namespace
                 // 归属结论必须长期留在面板上：成功模态框一闪而过，
                 // "用户强行用了未校验的档案"这种事事后必须还能翻出来（设计稿 §13.12）。
                 AppendRun(runs, L"归属校验：", kColorText, false);
-                switch (context.LastLoadVerdict)
+                switch (context.Workspace.LastLoadVerdict)
                 {
                     case LoadVerdict::Unverified:
                         AppendRun(runs, L"未能校验归属（用户已确认强行使用）", kColorWarn, true);
@@ -1715,8 +1612,8 @@ namespace
                         AppendRun(runs, L"拒绝加载", kColorWarn, true);
                         break;
                     case LoadVerdict::Verified:
-                        AppendRun(runs, context.LastLoadNote.empty() ? std::wstring(L"已通过")
-                                                                    : context.LastLoadNote,
+                        AppendRun(runs, context.Workspace.LastLoadNote.empty() ? std::wstring(L"已通过")
+                                                                    : context.Workspace.LastLoadNote,
                                   kColorOk, true);
                         break;
                     default:
@@ -1724,12 +1621,12 @@ namespace
                         break;
                 }
                 AppendRun(runs, L"\r\n", kColorText, false);
-                if ((context.LastLoadVerdict == LoadVerdict::Unverified ||
-                     context.LastLoadVerdict == LoadVerdict::Rejected) &&
-                    !context.LastLoadNote.empty())
+                if ((context.Workspace.LastLoadVerdict == LoadVerdict::Unverified ||
+                     context.Workspace.LastLoadVerdict == LoadVerdict::Rejected) &&
+                    !context.Workspace.LastLoadNote.empty())
                 {
-                    AppendRun(runs, context.LastLoadNote + L"\r\n",
-                              context.LastLoadVerdict == LoadVerdict::Unverified ? kColorWarn : kColorMuted, false);
+                    AppendRun(runs, context.Workspace.LastLoadNote + L"\r\n",
+                              context.Workspace.LastLoadVerdict == LoadVerdict::Unverified ? kColorWarn : kColorMuted, false);
                 }
             }
         }
@@ -1742,7 +1639,7 @@ namespace
             AppendRun(runs, L"1. 静态 Hash 表：", kColorText, false);
             if (StaticHashReady(context))
             {
-                AppendRun(runs, context.HasStatic ? context.LastStaticNote : std::wstring(L"已生成"), kColorOk, true);
+                AppendRun(runs, context.Workspace.HasStatic ? context.Workspace.LastStaticNote : std::wstring(L"已生成"), kColorOk, true);
             }
             else
             {
@@ -1751,9 +1648,9 @@ namespace
             AppendRun(runs, L"\r\n", kColorText, false);
 
             AppendRun(runs, L"2. 动态 XP3 输出：", kColorText, false);
-            if (context.ExtractProbe.exists)
+            if (context.Workspace.ExtractProbe.exists)
             {
-                AppendRun(runs, DescribeProbe(context.ExtractProbe, L"", L"已生成"), kColorOk, true);
+                AppendRun(runs, DescribeProbe(context.Workspace.ExtractProbe, L"", L"已生成"), kColorOk, true);
             }
             else
             {
@@ -1762,9 +1659,9 @@ namespace
             AppendRun(runs, L"\r\n", kColorText, false);
 
             AppendRun(runs, L"3. 资源名还原：", kColorText, false);
-            if (context.RestoreProbe.exists)
+            if (context.Workspace.RestoreProbe.exists)
             {
-                AppendRun(runs, DescribeProbe(context.RestoreProbe, L"", L"已生成"), kColorOk, true);
+                AppendRun(runs, DescribeProbe(context.Workspace.RestoreProbe, L"", L"已生成"), kColorOk, true);
             }
             else
             {
@@ -1777,9 +1674,9 @@ namespace
 
         // 1. 动态 XP3 输出
         AppendRun(runs, L"1. 动态 XP3 输出：", kColorText, false);
-        if (context.ExtractProbe.exists)
+        if (context.Workspace.ExtractProbe.exists)
         {
-            AppendRun(runs, DescribeProbe(context.ExtractProbe, L"", L"已生成"), kColorOk, true);
+            AppendRun(runs, DescribeProbe(context.Workspace.ExtractProbe, L"", L"已生成"), kColorOk, true);
         }
         else
         {
@@ -1789,15 +1686,15 @@ namespace
 
         // 2. 动态 Hash 输出
         AppendRun(runs, L"2. 动态 Hash 输出：", kColorText, false);
-        if (context.HashProbe.exists && (context.Mapping.directoryEntries > 0 || context.Mapping.fileNameEntries > 0))
+        if (context.Workspace.HashProbe.exists && (context.Workspace.Mapping.directoryEntries > 0 || context.Workspace.Mapping.fileNameEntries > 0))
         {
             wchar_t buffer[256]{};
             ::swprintf_s(buffer, L"已生成（目录 %s 条 / 文件 %s 条）",
-                         FormatCount(context.Mapping.directoryEntries).c_str(),
-                         FormatCount(context.Mapping.fileNameEntries).c_str());
+                         FormatCount(context.Workspace.Mapping.directoryEntries).c_str(),
+                         FormatCount(context.Workspace.Mapping.fileNameEntries).c_str());
             AppendRun(runs, buffer, kColorOk, true);
         }
-        else if (context.HashProbe.exists)
+        else if (context.Workspace.HashProbe.exists)
         {
             AppendRun(runs, L"目录存在，但还没有可用映射", kColorWarn, true);
         }
@@ -1811,9 +1708,9 @@ namespace
         // 这里只看"输出目录/报告在不在"，具体数字去 RestoreReport.txt 里看 ——
         // 还原跑在独立窗口里，主界面拿不到也不必维护一份自己的统计。
         AppendRun(runs, L"3. 资源名还原：", kColorText, false);
-        if (context.RestoreProbe.exists)
+        if (context.Workspace.RestoreProbe.exists)
         {
-            AppendRun(runs, DescribeProbe(context.RestoreProbe, L"", L"已生成"), kColorOk, true);
+            AppendRun(runs, DescribeProbe(context.Workspace.RestoreProbe, L"", L"已生成"), kColorOk, true);
         }
         else
         {
@@ -1840,12 +1737,12 @@ namespace
         AppendRun(runs, L"\r\n", kColorText, false);
 
         AppendSectionTitle(runs, L"还原结果");
-        const bool reportExists = !context.Paths.RestoreReport.empty() &&
-                                  ::GetFileAttributesW(context.Paths.RestoreReport.c_str()) != INVALID_FILE_ATTRIBUTES;
+        const bool reportExists = !context.Workspace.Paths.RestoreReport.empty() &&
+                                  ::GetFileAttributesW(context.Workspace.Paths.RestoreReport.c_str()) != INVALID_FILE_ATTRIBUTES;
         AppendRun(runs, L"还原报告：", kColorText, false);
         if (reportExists)
         {
-            const std::wstring stamp = FileTimestampText(context.Paths.RestoreReport);
+            const std::wstring stamp = FileTimestampText(context.Workspace.Paths.RestoreReport);
             AppendRun(runs, L"已生成" + (stamp.empty() ? std::wstring() : L"（" + stamp + L"）"), kColorOk, true);
         }
         else
@@ -1855,13 +1752,13 @@ namespace
         AppendRun(runs, L"\r\n", kColorText, false);
         AppendRun(runs,
                   L"位置：" +
-                      (context.Paths.RestoreReport.empty() ? std::wstring(L"（未选择目标游戏）")
-                                                          : context.Paths.RestoreReport) +
+                      (context.Workspace.Paths.RestoreReport.empty() ? std::wstring(L"（未选择目标游戏）")
+                                                          : context.Workspace.Paths.RestoreReport) +
                       L"\r\n\r\n",
                   kColorMuted, false);
 
         AppendSectionTitle(runs, L"关键目录");
-        if (context.Paths.GameDir.empty())
+        if (context.Workspace.Paths.GameDir.empty())
         {
             AppendRun(runs, L"（未选择目标游戏）\r\n", kColorMuted, false);
         }
@@ -1869,15 +1766,15 @@ namespace
         {
             // 模式1 的关键目录含 StaticHash_Output（设计稿 §8.3）；
             // 它不读 StringHashDumper_Output，列出来只会让人以为要用动态映射。
-            AppendRun(runs, context.StaticHashDir + L"\r\n", kColorMuted, false);
-            AppendRun(runs, context.Paths.ExtractDir + L"\r\n", kColorMuted, false);
-            AppendRun(runs, context.Paths.RestoreDir + L"\r\n", kColorMuted, false);
+            AppendRun(runs, context.Workspace.StaticHashDir + L"\r\n", kColorMuted, false);
+            AppendRun(runs, context.Workspace.Paths.ExtractDir + L"\r\n", kColorMuted, false);
+            AppendRun(runs, context.Workspace.Paths.RestoreDir + L"\r\n", kColorMuted, false);
         }
         else
         {
-            AppendRun(runs, context.Paths.ExtractDir + L"\r\n", kColorMuted, false);
-            AppendRun(runs, context.Paths.HashDir + L"\r\n", kColorMuted, false);
-            AppendRun(runs, context.Paths.RestoreDir + L"\r\n", kColorMuted, false);
+            AppendRun(runs, context.Workspace.Paths.ExtractDir + L"\r\n", kColorMuted, false);
+            AppendRun(runs, context.Workspace.Paths.HashDir + L"\r\n", kColorMuted, false);
+            AppendRun(runs, context.Workspace.Paths.RestoreDir + L"\r\n", kColorMuted, false);
         }
         return runs;
     }
@@ -2325,8 +2222,8 @@ namespace
     // 档案是否已经按「会社 / 作品」落在扩展集库里（只看库内真身 rules.int 在不在）。
     bool InstalledInLibrary(const UiContext& context)
     {
-        const std::wstring publisher = ExtensionSet::MakeSafePathComponent(context.Meta.publisher);
-        const std::wstring title = ExtensionSet::MakeSafePathComponent(context.Meta.title);
+        const std::wstring publisher = ExtensionSet::MakeSafePathComponent(context.Workspace.Meta.publisher);
+        const std::wstring title = ExtensionSet::MakeSafePathComponent(context.Workspace.Meta.title);
         if (publisher.empty() || title.empty() || context.LibraryRoot.empty())
         {
             return false;
@@ -2349,31 +2246,31 @@ namespace
                   kColorText, false);
         AppendRun(runs,
                   L"采集来源目录：" + EffectiveSourceDirectory(context) +
-                      (context.SourceOverride.empty() ? L"（默认）" : L"（已覆盖）") + L"\r\n",
+                      (context.Workspace.SourceOverride.empty() ? L"（默认）" : L"（已覆盖）") + L"\r\n",
                   kColorMuted, false);
         AppendRun(runs,
                   L"测试来源目录：" + EffectiveTestDirectory(context) +
-                      (context.TestSourceOverride.empty() ? L"（跟随采集来源）" : L"（已覆盖）") + L"\r\n",
+                      (context.Workspace.TestSourceOverride.empty() ? L"（跟随采集来源）" : L"（已覆盖）") + L"\r\n",
                   kColorMuted, false);
         AppendRun(runs,
                   L"档案路径：" +
-                      (context.DraftArchive.empty() ? std::wstring(L"（未选择目标游戏）") : context.DraftArchive) +
+                      (context.Workspace.DraftArchive.empty() ? std::wstring(L"（未选择目标游戏）") : context.Workspace.DraftArchive) +
                       L"\r\n",
-                  context.DraftArchive.empty() ? kColorWarn : kColorMuted, false);
-        if (!context.MakeNote.empty())
+                  context.Workspace.DraftArchive.empty() ? kColorWarn : kColorMuted, false);
+        if (!context.Workspace.MakeNote.empty())
         {
-            AppendRun(runs, L"最近操作：" + context.MakeNote + L"\r\n", kColorAccent, true);
+            AppendRun(runs, L"最近操作：" + context.Workspace.MakeNote + L"\r\n", kColorAccent, true);
         }
-        if (context.HasGenerate && !context.LastGenerateNote.empty())
+        if (context.Workspace.HasGenerate && !context.Workspace.LastGenerateNote.empty())
         {
-            AppendRun(runs, context.LastGenerateNote + L"\r\n", kColorMuted, false);
+            AppendRun(runs, context.Workspace.LastGenerateNote + L"\r\n", kColorMuted, false);
         }
         AppendRun(runs, L"\r\n", kColorText, false);
 
         AppendSectionTitle(runs, L"测试结果（仅供参考）");
-        if (context.HasDryRun)
+        if (context.Workspace.HasDryRun)
         {
-            AppendRun(runs, context.LastTestNote + L"\r\n", kColorText, false);
+            AppendRun(runs, context.Workspace.LastTestNote + L"\r\n", kColorText, false);
         }
         else
         {
@@ -2385,11 +2282,11 @@ namespace
         AppendRun(runs, L"\r\n", kColorText, false);
 
         AppendSectionTitle(runs, L"下一步建议");
-        if (context.ExePath.empty())
+        if (context.Workspace.Paths.GameExe.empty())
         {
             AppendRun(runs, L"先选择目标游戏主程序（.exe）。\r\n", kColorWarn, false);
         }
-        else if (!context.HasGenerate)
+        else if (!context.Workspace.HasGenerate)
         {
             AppendRun(runs,
                       L"先点「生成当前游戏扩展集」——它合并 StringHashDumper_Output 下的采集与还原成果，"
@@ -2418,12 +2315,12 @@ namespace
                   kColorMuted, false);
         AppendRun(runs,
                   L"当前扩展集：" +
-                      (context.DraftArchive.empty() ? std::wstring(L"（未选择目标游戏）") : context.DraftArchive) +
+                      (context.Workspace.DraftArchive.empty() ? std::wstring(L"（未选择目标游戏）") : context.Workspace.DraftArchive) +
                       L"\r\n",
                   kColorMuted, false);
         {
-            const std::wstring publisher = ExtensionSet::MakeSafePathComponent(context.Meta.publisher);
-            const std::wstring title = ExtensionSet::MakeSafePathComponent(context.Meta.title);
+            const std::wstring publisher = ExtensionSet::MakeSafePathComponent(context.Workspace.Meta.publisher);
+            const std::wstring title = ExtensionSet::MakeSafePathComponent(context.Workspace.Meta.title);
             if (!publisher.empty() && !title.empty() && !context.LibraryRoot.empty())
             {
                 AppendRun(runs,
@@ -2440,64 +2337,20 @@ namespace
 
     // ---------- 状态刷新 ----------
 
-    void SyncTargetFromEdit(UiContext& context)
-    {
-        wchar_t buffer[MAX_PATH * 2]{};
-        ::GetWindowTextW(::GetDlgItem(context.Window, IDC_YUA_EXE_EDIT), buffer, _countof(buffer));
-        const std::wstring text = buffer;
-        if (text != context.ExePath)
-        {
-            context.ExePath = text;
-            context.Paths = BuildWorkspace(text);
-            RefreshSetPaths(context);
-            Host::SetTargetExe(text);
-            if (context.Window != nullptr)
-            {
-                // 手工改路径也要同步标题栏与 Bridge 工作区信息，否则失焦后标题仍是旧 exe。
-                ::SetWindowTextW(context.Window, BuildCaption(text).c_str());
-                Bridge::NotifyWorkspace(context);
-            }
-        }
-    }
+    constexpr UINT kWorkspaceReady = WM_APP + 0x5E0;
 
     void RefreshProbes(UiContext& context, bool deep)
     {
-        if (context.Paths.GameDir.empty())
+        context.Workspace.RefreshPresence();
+        const HWND window = context.Window;
+        if (!context.Probes.Request(context.Workspace.Paths, deep || context.CheckRequested, [window] {
+                ::PostMessageW(window, kWorkspaceReady, 0, 0);
+            }))
         {
-            context.ExtractProbe = DirProbe{};
-            context.HashProbe = DirProbe{};
-            context.RestoreProbe = DirProbe{};
-            context.Mapping = MappingSummary{};
-            context.ProbedDeep = false;
-            return;
+            context.CheckRequested = false;
+            Host::LogLine(Log::Level::Warn, L"[YuaExtract] 无法启动工作区扫描");
+            ShowUiError(context, L"无法检查工作区", L"后台扫描启动失败，请重试。");
         }
-
-        context.ExtractProbe = ProbeDirectory(context.Paths.ExtractDir, deep);
-        context.HashProbe = ProbeDirectory(context.Paths.HashDir, deep);
-        context.RestoreProbe = ProbeDirectory(context.Paths.RestoreDir, deep);
-        if (deep || context.HashProbe.exists)
-        {
-            context.Mapping = LoadMappingSummary(context.Paths.HashDir);
-        }
-        else
-        {
-            context.Mapping = MappingSummary{};
-        }
-        context.ProbedDeep = deep;
-    }
-
-    // 只做"目录在不在"的便宜检查，给定时器用。
-    bool CheapStateChanged(const UiContext& context)
-    {
-        if (context.Paths.GameDir.empty())
-        {
-            return false;
-        }
-        const bool extract = ::GetFileAttributesW(context.Paths.ExtractDir.c_str()) != INVALID_FILE_ATTRIBUTES;
-        const bool hash = ::GetFileAttributesW(context.Paths.HashDir.c_str()) != INVALID_FILE_ATTRIBUTES;
-        const bool restore = ::GetFileAttributesW(context.Paths.RestoreDir.c_str()) != INVALID_FILE_ATTRIBUTES;
-        return extract != context.ExtractProbe.exists || hash != context.HashProbe.exists ||
-               restore != context.RestoreProbe.exists;
     }
 
     // 切页签时统一决定谁可见：首页 / 制作页签各有一组控件，目标游戏与任务进度两行两边共用。
@@ -2603,12 +2456,30 @@ namespace
         SetViewRuns(view, &context, runs, true);
     }
 
-    void RefreshAll(UiContext& context, bool deep)
+    void ReceiveWorkspaceProbe(UiContext& context)
     {
-        SyncTargetFromEdit(context);
-        RefreshProbes(context, deep);
+        WorkspaceProbeResult result;
+        if (!context.Probes.TryTake(result)) return;
+        const bool notify = context.CheckRequested;
+        context.CheckRequested = false;
+        std::wstring error = result.Error;
+        for (const DirProbe* probe : { &result.ExtractProbe, &result.HashProbe, &result.RestoreProbe })
+        {
+            if (error.empty() && !probe->error.empty()) error = probe->error;
+        }
+        context.Workspace.ApplyProbe(std::move(result));
         UpdateOverview(context);
-        UpdateLogView(context);
+        Bridge::NotifyWorkspace(context);
+        if (!error.empty())
+        {
+            Host::LogLine(Log::Level::Warn, L"[YuaExtract] 工作区统计不完整：" + error);
+            if (notify) ShowUiError(context, L"工作区统计不完整", error);
+        }
+        else if (notify)
+        {
+            Host::LogLine(Log::Level::Info, L"[YuaExtract] 检查状态完成，工作区 " + context.Workspace.Paths.GameDir);
+            Bridge::NotifyToast(L"info", L"工作区状态已刷新", context.Workspace.Paths.GameDir.c_str());
+        }
     }
 
     // ---------- 布局 ----------
@@ -3081,7 +2952,8 @@ namespace
     // 光在 StartJob 里检查太晚 —— 那些动作在 StartJob 之前就已经改过 context 了。
     bool JobBusy(const UiContext& context)
     {
-        return context.JobActive || context.ClosePending || context.Batch.Busy();
+        return context.Job.Lifecycle.Active() || Bridge::OnlineWorkActive() ||
+               context.ClosePending || context.Batch.Busy();
     }
 
     bool RejectIfBusy(UiContext& context, const wchar_t* action)
@@ -3099,7 +2971,7 @@ namespace
     bool TargetChangeBusy(const UiContext& context)
     {
         return JobBusy(context) || context.JobDoneUi || context.PrepareBusy ||
-               context.Closing || Bridge::OnlineWorkActive() ||
+               context.Closing ||
                (context.RestoreWindow && ::IsWindow(context.RestoreWindow) &&
                 Restore::IsRestoreRunning(context.RestoreWindow));
     }
@@ -3192,6 +3064,20 @@ namespace
     }
 
 
+    void SyncTargetFromEdit(UiContext& context)
+    {
+        const HWND edit = ::GetDlgItem(context.Window, IDC_YUA_EXE_EDIT);
+        if (!edit) return;
+        const auto text = GetControlText(edit);
+        if (text == context.Workspace.Paths.GameExe) return;
+        if (TargetChangeBusy(context))
+        {
+            ::SetWindowTextW(edit, context.Workspace.Paths.GameExe.c_str());
+            return;
+        }
+        ApplyTarget(context, text);
+    }
+
     std::wstring RequireTarget(UiContext& context)
     {
         if (RejectIfBusy(context, L"切换目标游戏"))
@@ -3199,7 +3085,7 @@ namespace
             return std::wstring();
         }
         SyncTargetFromEdit(context);
-        if (context.ExePath.empty())
+        if (context.Workspace.Paths.GameExe.empty())
         {
             std::wstring chosen;
             if (!Host::PickGameExe(context.Window, chosen))
@@ -3207,42 +3093,25 @@ namespace
                 return std::wstring();
             }
             ApplyTarget(context, chosen);
-            return context.ExePath;
+            return context.Workspace.Paths.GameExe;
         }
-        if (::GetFileAttributesW(context.ExePath.c_str()) == INVALID_FILE_ATTRIBUTES)
+        if (::GetFileAttributesW(context.Workspace.Paths.GameExe.c_str()) == INVALID_FILE_ATTRIBUTES)
         {
-            ShowUiError(context, L"目标游戏不存在", L"目标游戏主程序不存在：\r\n" + context.ExePath);
+            ShowUiError(context, L"目标游戏不存在", L"目标游戏主程序不存在：\r\n" + context.Workspace.Paths.GameExe);
             return std::wstring();
         }
-        return context.ExePath;
+        return context.Workspace.Paths.GameExe;
     }
 
     void ApplyTarget(UiContext& context, const std::wstring& exePath)
     {
-        const std::wstring oldDir = context.Paths.GameDir;
-        context.ExePath = exePath;
-        context.Paths = BuildWorkspace(exePath);
-        if (_wcsicmp(oldDir.c_str(), context.Paths.GameDir.c_str()) != 0)
+        context.CheckRequested = false;
+        context.Workspace.SelectTarget(exePath);
+        if (HWND edit = ::GetDlgItem(context.Window, IDC_YUA_EXE_EDIT))
         {
-            context.Stage = 0;
-            context.StageNote.clear();
-            context.SourceOverride.clear();
-            context.TestSourceOverride.clear();
-            context.HasGenerate = false;
-            context.HasDryRun = false;
-            context.HasStatic = false;
-            context.LastGenerateNote.clear();
-            context.LastTestNote.clear();
-            context.LastStaticNote.clear();
-            context.MakeNote.clear();
-            context.LastLoadNote.clear();
-            context.LastLoadVerdict = LoadVerdict::NotLoaded;
-            context.Meta.title = ExeStem(exePath);
+            ::SetWindowTextW(edit, exePath.c_str());
         }
-        RefreshSetPaths(context);
-        ::SetWindowTextW(::GetDlgItem(context.Window, IDC_YUA_EXE_EDIT), exePath.c_str());
         Host::SetTargetExe(exePath);
-
         ::SetWindowTextW(context.Window, BuildCaption(exePath).c_str());
         context.RenderedOverview.clear();
         RefreshProbes(context, true);
@@ -3292,14 +3161,14 @@ namespace
 
         // 补丁流程可能要跑几秒，先把状态写进面板并强制重绘一次 ——
         // 否则这几秒里界面没有任何反馈，看起来就像"按钮坏了"。
-        context.StageNote = L"正在检查目标（反篡改补丁流程）……";
+        context.Workspace.StageNote = L"正在检查目标（反篡改补丁流程）……";
         context.RenderedOverview.clear();
         UpdateOverview(context);
         ::UpdateWindow(context.Window);
 
         std::wstring prepareError;
         const Host::PrepareStatus status =
-            Host::PrepareTargetExe(context.Window, context.ExePath, prepareError);
+            Host::PrepareTargetExe(context.Window, context.Workspace.Paths.GameExe, prepareError);
         if (status == Host::PrepareStatus::Ready)
         {
             return true;
@@ -3307,7 +3176,7 @@ namespace
         if (status == Host::PrepareStatus::Cancelled)
         {
             Host::LogLine(Log::Level::Warn, L"[YuaExtract] 用户取消了反篡改补丁流程，本次启动中止");
-            context.StageNote = L"启动已中止（用户取消了反篡改补丁流程）";
+            context.Workspace.StageNote = L"启动已中止（用户取消了反篡改补丁流程）";
             context.RenderedOverview.clear();
             UpdateOverview(context);
             return false;
@@ -3315,7 +3184,7 @@ namespace
         if (status == Host::PrepareStatus::Failed)
         {
             Host::LogLine(Log::Level::Warn, L"[YuaExtract] 反篡改补丁流程失败：不继续启动： " + prepareError);
-            context.StageNote = L"启动已中止（反篡改补丁流程失败）";
+            context.Workspace.StageNote = L"启动已中止（反篡改补丁流程失败）";
             context.RenderedOverview.clear();
             UpdateOverview(context);
             Host::ShowError(context.Window,
@@ -3325,12 +3194,12 @@ namespace
         }
 
         // Status == Patched：只认本次流程刚产出的 _crack.exe（PrepareTargetExe 已核对时间戳）。
-        const std::wstring cracked = Host::CrackedExePath(context.ExePath);
+        const std::wstring cracked = Host::CrackedExePath(context.Workspace.Paths.GameExe);
         if (cracked.empty())
         {
             Host::LogLine(Log::Level::Warn,
                           L"[YuaExtract] 补丁流程报告已产出 _crack.exe，但文件不存在，本次启动中止");
-            context.StageNote = L"启动已中止（找不到本次补丁产物）";
+            context.Workspace.StageNote = L"启动已中止（找不到本次补丁产物）";
             context.RenderedOverview.clear();
             UpdateOverview(context);
             Host::ShowError(context.Window, L"补丁流程报告成功，但找不到本次产出的 _crack.exe，启动已中止。");
@@ -3340,7 +3209,7 @@ namespace
         Host::LogLine(Log::Level::Info,
                       L"[YuaExtract] 补丁流程已产出 " + cracked + L"，自动改用该文件作为目标继续启动");
         ApplyTarget(context, cracked);
-        context.StageNote = L"已自动改用补丁产物 " + cracked;
+        context.Workspace.StageNote = L"已自动改用补丁产物 " + cracked;
         return true;
     }
 
@@ -3361,7 +3230,7 @@ namespace
             return;
         }
 
-        context.StageNote = L"正在启动游戏并注入解包模块……";
+        context.Workspace.StageNote = L"正在启动游戏并注入解包模块……";
         context.RenderedOverview.clear();
         UpdateOverview(context);
         ::UpdateWindow(context.Window);
@@ -3373,8 +3242,8 @@ namespace
             return;
         }
 
-        context.Stage = 1;
-        context.StageNote = L"已启动游戏并注入解包界面（" + TimestampNow() + L"）";
+        context.Workspace.Stage = 1;
+        context.Workspace.StageNote = L"已启动游戏并注入解包界面（" + TimestampNow() + L"）";
         Host::LogLine(Log::Level::Info, L"[YuaExtract] 步骤1：已注入 CxdecExtractorUI.dll");
         RefreshProbes(context, false);
         UpdateOverview(context);
@@ -3398,9 +3267,9 @@ namespace
         }
 
         // 待恢复目录预填成 Extractor_Output（存在才填），省掉上游那个手动选目录的弹窗。
-        std::wstring target = context.ExtractProbe.exists ? context.Paths.ExtractDir : std::wstring();
+        std::wstring target = context.Workspace.ExtractProbe.exists ? context.Workspace.Paths.ExtractDir : std::wstring();
 
-        context.StageNote = L"正在启动游戏并注入 Hash 收集模块……";
+        context.Workspace.StageNote = L"正在启动游戏并注入 Hash 收集模块……";
         context.RenderedOverview.clear();
         UpdateOverview(context);
         ::UpdateWindow(context.Window);
@@ -3412,8 +3281,8 @@ namespace
             return;
         }
 
-        context.Stage = 2;
-        context.StageNote = L"已启动游戏并注入 Hash 收集模块（" + TimestampNow() + L"）";
+        context.Workspace.Stage = 2;
+        context.Workspace.StageNote = L"已启动游戏并注入 Hash 收集模块（" + TimestampNow() + L"）";
         Host::LogLine(Log::Level::Info, L"[YuaExtract] 步骤2：已注入 CxdecStringDumper.dll");
         RefreshProbes(context, false);
         UpdateOverview(context);
@@ -3450,10 +3319,6 @@ namespace
     void ResetJob(UiContext& context, JobKind kind, const std::wstring& stage)
     {
         SetJob& job = context.Job;
-        job.Id = ++context.NextJobId;
-        ::InterlockedExchange(&job.Cancel, 0);
-        ::InterlockedExchange(&job.Done, 0);
-        ::InterlockedExchange(&job.Percent, 0);
         job.Kind = kind;
         job.Ok = false;
         job.Failure = ExtensionSet::LoadFailure::None;
@@ -3474,20 +3339,6 @@ namespace
         job.Load = ExtensionSet::LoadResult{};
     }
 
-    void SetJobStage(SetJob& job, unsigned int percent, const std::wstring& stage)
-    {
-        if (job.LockReady)
-        {
-            ::EnterCriticalSection(&job.Lock);
-        }
-        job.Percent = static_cast<LONG>(percent);
-        job.Stage = stage;
-        if (job.LockReady)
-        {
-            ::LeaveCriticalSection(&job.Lock);
-        }
-    }
-
     // 这次加载是不是"未校验放行"。
     // 内核在 allowUnverified 且拿不到当前盐时会把 match 标成 IdentityMatch::Unverified
     //（并保证 matchNote 里写明"未能校验归属"）；这里同时认 matchNote 措辞，免得将来漏判。
@@ -3500,22 +3351,13 @@ namespace
         return job.Load.matchNote.find(L"未能校验归属") != std::wstring::npos;
     }
 
-    // 任务线程。只碰 SetJob 与 PostMessage，不直接动界面控件。
     DWORD WINAPI SetJobThreadProc(LPVOID parameter)
     {
-        UiContext* context = static_cast<UiContext*>(parameter);
-        SetJob& job = context->Job;
-        const HWND notify = context->Window;
-        const unsigned int jobId = job.Id;
-
-        const auto cancelled = [&job](void) -> bool
+        SetJob& job = *static_cast<SetJob*>(parameter);
+        const auto cancelled = [&job] { return job.Lifecycle.Cancelled(); };
+        const auto progress = [&job](unsigned int percent, const std::wstring& stage)
         {
-            return ::InterlockedCompareExchange(&job.Cancel, 0, 0) != 0;
-        };
-        const auto progress = [&job, notify, jobId](unsigned int percent, const std::wstring& stage)
-        {
-            SetJobStage(job, percent, stage);
-            ::PostMessageW(notify, kSetProgressMessage, jobId, 0);
+            job.Lifecycle.Report(percent, stage);
         };
 
         try
@@ -3597,8 +3439,6 @@ namespace
             job.Error = L"后台任务抛出未知异常。";
         }
 
-        ::InterlockedExchange(&job.Done, 1);
-        ::PostMessageW(notify, kSetDoneMessage, jobId, 0);
         return 0;
     }
 
@@ -3612,16 +3452,12 @@ namespace
         }
         SetJob& job = context.Job;
         job.FromWebView = context.InWebViewRequest;
-        job.Thread = ::CreateThread(nullptr, 0u, SetJobThreadProc, &context, 0u, nullptr);
-        if (!job.Thread)
+        if (!job.Lifecycle.Start(context.Window, SetJobThreadProc, &job, job.Stage))
         {
             job.Kind = JobKind::None;
             Host::ShowError(context.Window, L"启动后台任务线程失败。");
             return false;
         }
-        // 降一档优先级：这些任务都会吃满一个核（逐条哈希重算），别跟界面重绘抢 CPU。
-        ::SetThreadPriority(job.Thread, THREAD_PRIORITY_BELOW_NORMAL);
-        context.JobActive = true;
         SetJobInteractionLocked(context, true);
         if (HWND cancel = ::GetDlgItem(context.Window, IDC_YUA_TASK_CANCEL))
         {
@@ -3630,31 +3466,6 @@ namespace
         SetTaskText(context, job.Stage);
         SetTaskProgress(context, 0);
         return true;
-    }
-
-    void OnJobProgress(UiContext& context, unsigned int jobId)
-    {
-        SetJob& job = context.Job;
-        if (!context.JobActive || job.Id != jobId)
-        {
-            // 上一轮任务迟到的进度消息：丢弃，别把新任务的进度条改回旧值。
-            return;
-        }
-        unsigned int percent = 0u;
-        std::wstring stage;
-        if (job.LockReady)
-        {
-            ::EnterCriticalSection(&job.Lock);
-        }
-        percent = static_cast<unsigned int>(job.Percent);
-        stage = job.Stage;
-        if (job.LockReady)
-        {
-            ::LeaveCriticalSection(&job.Lock);
-        }
-        SetTaskProgress(context, percent);
-        SetTaskText(context, stage.empty() ? L"正在处理……" : stage);
-        Bridge::NotifyJob(context);
     }
 
     // 模式1 步骤1：加载选中的扩展集 → 写 StaticHash_Output\StaticHash.lst。
@@ -3667,46 +3478,34 @@ namespace
         }
         ResetJob(context, JobKind::StaticHash, L"正在加载扩展集档案……");
         ExtensionSet::LoadOptions options = ExtensionSet::ResolveLoadOptions(
-            context.ExePath, Host::LogDirectory(),
-            ExtensionSet::DefaultStaticKeyDirectory(context.Paths.GameDir));
+            context.Workspace.Paths.GameExe, Host::LogDirectory(),
+            ExtensionSet::DefaultStaticKeyDirectory(context.Workspace.Paths.GameDir));
         options.allowUnverified = allowUnverified;
         context.Job.LoadOptions = options;
         context.Job.LibraryRoot = context.LibraryRoot;
         context.Job.Publisher = context.SelectedPublisher;
         context.Job.Title = context.SelectedTitle;
-        context.Job.OutputDirectory = context.StaticHashDir;
+        context.Job.OutputDirectory = context.Workspace.StaticHashDir;
         return StartJob(context);
     }
 
-    // 任务收尾：结论落到界面状态与右侧概览。
-    void OnJobDone(UiContext& context, unsigned int jobId)
+    // 每次最多消费一个快照，结论只在本轮线程真正退出后处理一次。
+    void PollJob(UiContext& context, UINT_PTR timer)
     {
         SetJob& job = context.Job;
-        if (job.Id != jobId)
+        if (context.Closing || context.ClosePending || context.JobDoneUi) return;
+        if (!job.Lifecycle.TryFinish(timer))
         {
-            // 上一轮任务迟到的完成消息：结果早已处理过，不能拿它去改下一轮的状态。
+            DesktopProgress progress;
+            if (job.Lifecycle.TakeProgress(progress))
+            {
+                SetTaskProgress(context, progress.Percent);
+                SetTaskText(context, progress.Stage.empty() ? L"正在处理……" : progress.Stage);
+                Bridge::NotifyJob(context);
+            }
             return;
         }
-        if (!context.JobActive)
-        {
-            // 关闭路径已经 join 过线程并释放了 JobActive。这里仍做一次无副作用的
-            // 结果清理，不能因为 JobActive=false 就把迟到 Done 当成"什么都不用做"。
-            job.Kind = JobKind::None;
-            job.Generate = ExtensionSet::GenerateResult{};
-            job.Static = ExtensionSet::StaticHashResult{};
-            job.DryRun = ExtensionSet::DryRunResult{};
-            job.Load = ExtensionSet::LoadResult{};
-            return;
-        }
-        if (job.Thread)
-        {
-            // Done 是在线程体最后置位的，这里 join 立即返回；用 INFINITE 是为了
-            // 无论调度多慢都真正等到线程退出，之后才关闭句柄、才允许复用 Job。
-            ::WaitForSingleObject(job.Thread, INFINITE);
-            ::CloseHandle(job.Thread);
-            job.Thread = nullptr;
-        }
-        context.JobActive = false;
+        job.Stage = job.Lifecycle.Snapshot().Stage;
         SetJobInteractionLocked(context, false);
         SetTaskIdle(context);
 
@@ -3729,28 +3528,15 @@ namespace
             }
         } doneUiGuard(context.JobDoneUi, context.InWebViewRequest, job.FromWebView);
 
-        if (context.ClosePending)
-        {
-            // 用户已经确认关闭：不要弹任何结论框（模态框会拖住关闭流程），只记日志。
-            job.Kind = JobKind::None;
-            job.Generate = ExtensionSet::GenerateResult{};
-            job.Static = ExtensionSet::StaticHashResult{};
-            job.DryRun = ExtensionSet::DryRunResult{};
-            job.Load = ExtensionSet::LoadResult{};
-            Host::LogLine(Log::Level::Info,
-                          L"[YuaExtract] 后台任务结束；关闭请求已挂起，跳过结果弹框");
-            return;
-        }
-
         const JobKind kind = job.Kind;
         job.Kind = JobKind::None;
         const bool ok = job.Ok;
         const std::wstring error = job.Error;
-        const bool cancelledByUser = ::InterlockedCompareExchange(&job.Cancel, 0, 0) != 0;
+        const bool cancelledByUser = job.Lifecycle.Cancelled();
 
         if (!ok && cancelledByUser)
         {
-            context.MakeNote = L"任务已取消（" + TimestampNow() + L"）";
+            context.Workspace.MakeNote = L"任务已取消（" + TimestampNow() + L"）";
             Host::LogLine(Log::Level::Warn, L"[YuaExtract] 后台任务被取消");
             ShowUiInfo(context, L"任务已取消", L"任务已取消。已经写出的文件保留。");
             job.Generate = ExtensionSet::GenerateResult{};
@@ -3772,18 +3558,18 @@ namespace
             {
                 if (ok)
                 {
-                    context.HasGenerate = true;
-                    context.LastGenerateNote = ExtensionSet::DescribeGenerateResult(job.Generate);
-                    context.MakeNote = L"已生成扩展集档案（" + FormatSize(job.Generate.archiveBytes) + L"）：" +
+                    context.Workspace.HasGenerate = true;
+                    context.Workspace.LastGenerateNote = ExtensionSet::DescribeGenerateResult(job.Generate);
+                    context.Workspace.MakeNote = L"已生成扩展集档案（" + FormatSize(job.Generate.archiveBytes) + L"）：" +
                                        job.Generate.archivePath;
-                    Host::LogLine(Log::Level::Info, L"[YuaExtract] 生成扩展集：" + context.MakeNote);
+                    Host::LogLine(Log::Level::Info, L"[YuaExtract] 生成扩展集：" + context.Workspace.MakeNote);
                     ShowUiInfo(context, L"扩展集档案已生成",
                                L"扩展集档案已生成：\r\n" + job.Generate.archivePath + L"\r\n\r\n" +
-                                   context.LastGenerateNote);
+                                   context.Workspace.LastGenerateNote);
                 }
                 else
                 {
-                    context.MakeNote = L"生成扩展集失败。";
+                    context.Workspace.MakeNote = L"生成扩展集失败。";
                     Host::LogLine(Log::Level::Warn, L"[YuaExtract] 生成扩展集失败：" + error);
                     ShowUiError(context, L"生成当前游戏扩展集失败",
                                 L"生成当前游戏扩展集失败：\r\n" +
@@ -3795,35 +3581,35 @@ namespace
             {
                 if (ok)
                 {
-                    context.HasStatic = true;
+                    context.Workspace.HasStatic = true;
                     wchar_t buffer[128]{};
                     ::swprintf_s(buffer, L"已生成（目录 %s 条 / 文件 %s 条）",
                                  FormatCount(job.Static.directoryEntries).c_str(),
                                  FormatCount(job.Static.fileEntries).c_str());
-                    context.LastStaticNote = buffer;
-                    context.Stage = 1;
+                    context.Workspace.LastStaticNote = buffer;
+                    context.Workspace.Stage = 1;
                     // 归属结论留在上下文里，概览的「扩展集状态」会一直显示（不能只留在弹框里）。
-                    context.LastLoadNote = job.Load.matchNote;
-                    context.LastLoadVerdict = job.UnverifiedLoad ? LoadVerdict::Unverified : LoadVerdict::Verified;
+                    context.Workspace.LastLoadNote = job.Load.matchNote;
+                    context.Workspace.LastLoadVerdict = job.UnverifiedLoad ? LoadVerdict::Unverified : LoadVerdict::Verified;
                     if (job.UnverifiedLoad)
                     {
                         // 强行使用这条路径必须留下痕迹：StageNote 不能被"成功"盖成一句无事发生的话。
-                        context.StageNote = L"已生成静态 Hash 表，但未能校验归属（用户已确认强行使用）（" +
+                        context.Workspace.StageNote = L"已生成静态 Hash 表，但未能校验归属（用户已确认强行使用）（" +
                                             TimestampNow() + L"）";
                         Host::LogLine(Log::Level::Warn,
                                       L"[YuaExtract] 模式1 步骤1：未能校验归属（用户已确认强行使用）—— " +
-                                          context.LastLoadNote);
+                                          context.Workspace.LastLoadNote);
                     }
                     else
                     {
-                        context.StageNote = L"已用扩展集生成静态 Hash 表（" + TimestampNow() + L"）";
-                        Host::LogLine(Log::Level::Info, L"[YuaExtract] 模式1 步骤1 归属：" + context.LastLoadNote);
+                        context.Workspace.StageNote = L"已用扩展集生成静态 Hash 表（" + TimestampNow() + L"）";
+                        Host::LogLine(Log::Level::Info, L"[YuaExtract] 模式1 步骤1 归属：" + context.Workspace.LastLoadNote);
                     }
-                    Host::LogLine(Log::Level::Info, L"[YuaExtract] 模式1 步骤1：" + context.LastStaticNote + L" → " +
+                    Host::LogLine(Log::Level::Info, L"[YuaExtract] 模式1 步骤1：" + context.Workspace.LastStaticNote + L" → " +
                                                         job.Static.path);
                     ShowUiInfo(context, L"静态 Hash 表已生成",
                                L"静态 Hash 表已生成：\r\n" + job.Static.path + L"\r\n\r\n" +
-                                   ExtensionSet::DescribeLoadResult(job.Load) + L"\r\n" + context.LastStaticNote);
+                                   ExtensionSet::DescribeLoadResult(job.Load) + L"\r\n" + context.Workspace.LastStaticNote);
                 }
                 else
                 {
@@ -3831,8 +3617,8 @@ namespace
                     // 换过版本"的游戏，必须给出可操作的出路。**不同失败分类的出路完全不同**
                     //（设计稿 §2.1 + 验证报告 P-3）：档案坏了要重新生成/重新安装，
                     // 盐不同要换回本作的盐，只有"拿不到当前盐"才谈得上放宽。
-                    context.LastLoadNote = job.Load.matchNote.empty() ? error : job.Load.matchNote;
-                    context.LastLoadVerdict = LoadVerdict::Rejected;
+                    context.Workspace.LastLoadNote = job.Load.matchNote.empty() ? error : job.Load.matchNote;
+                    context.Workspace.LastLoadVerdict = LoadVerdict::Rejected;
                     switch (job.Failure)
                     {
                         case ExtensionSet::LoadFailure::Unverified:
@@ -3862,14 +3648,14 @@ namespace
                             {
                                 Host::LogLine(Log::Level::Info,
                                               L"[YuaExtract] 模式1 步骤1：先做静态 Key 提取，再重试加载扩展集");
-                                context.StageNote = L"正在提取静态 Key，随后自动重试加载扩展集……";
+                                context.Workspace.StageNote = L"正在提取静态 Key，随后自动重试加载扩展集……";
                                 context.RenderedOverview.clear();
                                 UpdateOverview(context);
                                 ::UpdateWindow(context.Window);
                                 if (!Host::RunStaticKeyExtractionForTarget(context.Window))
                                 {
                                     // 用户没确认 / 提取失败：不得无条件重试。
-                                    context.StageNote = L"静态 Key 提取未执行或失败，已停止本次步骤1。";
+                                    context.Workspace.StageNote = L"静态 Key 提取未执行或失败，已停止本次步骤1。";
                                     context.RenderedOverview.clear();
                                     UpdateOverview(context);
                                     return;
@@ -3887,7 +3673,7 @@ namespace
                             {
                                 Host::LogLine(Log::Level::Warn,
                                               L"[YuaExtract] 模式1 步骤1：用户选择强行使用未校验的扩展集");
-                                context.StageNote = L"扩展集未能校验归属（用户已确认强行使用）";
+                                context.Workspace.StageNote = L"扩展集未能校验归属（用户已确认强行使用）";
                                 BeginStaticHashJob(context, true);
                                 return;
                             }
@@ -3934,7 +3720,7 @@ namespace
                         {
                             const ExtensionSet::SaltResult currentSalt = ExtensionSet::ResolveSalt(
                                 Host::LogDirectory(),
-                                ExtensionSet::DefaultStaticKeyDirectory(context.Paths.GameDir));
+                                ExtensionSet::DefaultStaticKeyDirectory(context.Workspace.Paths.GameDir));
                             if (Bridge::UsingWebView())
                             {
                                 Bridge::RequestConfirm(
@@ -3992,7 +3778,7 @@ namespace
                             break;
                         }
                     }
-                    context.StageNote = L"生成静态 Hash 表失败。";
+                    context.Workspace.StageNote = L"生成静态 Hash 表失败。";
                     Host::LogLine(Log::Level::Warn, L"[YuaExtract] 模式1 步骤1 失败：" + error);
                 }
                 break;
@@ -4001,7 +3787,7 @@ namespace
             {
                 if (ok)
                 {
-                    context.HasDryRun = true;
+                    context.Workspace.HasDryRun = true;
                     // 展示口径（设计稿 §5，2026-10-13 定）：三行数字必须分开显示 ——
                     // 「文件名可解（去重）」是 resolvedFiles，「整路径可还原」是 fullyResolvedFiles，
                     // 两者不是同一个数（差在"目录未知但文件名已知"的那批，默认语义下会被丢弃）。
@@ -4033,7 +3819,7 @@ namespace
                                      job.Load.matchNote.empty() ? L"（内核没有给出结论）" : job.Load.matchNote.c_str(),
                                      job.DryRunOptions.sourceDirectory.c_str(), job.ArchivePath.c_str(),
                                      FormatSize(FileSizeBytes(job.ArchivePath)).c_str());
-                        context.LastTestNote = buffer;
+                        context.Workspace.LastTestNote = buffer;
                     }
                     // 内核的整份结论进日志（面板按上面几行口径显示，免得两处措辞不一致）。
                     // 日志是一行一条，把多行结论折成一行，别把日志格式撑坏。
@@ -4043,15 +3829,15 @@ namespace
                         detail.replace(at, 2u, L" / ");
                     }
                     Host::LogLine(Log::Level::Info, L"[YuaExtract] 干跑测试完成：" + detail);
-                    context.MakeNote = L"干跑测试完成（" + TimestampNow() + L"）";
+                    context.Workspace.MakeNote = L"干跑测试完成（" + TimestampNow() + L"）";
                     if (Bridge::UsingWebView())
                     {
-                        Bridge::NotifyToast(L"info", L"干跑测试完成", context.LastTestNote.c_str());
+                        Bridge::NotifyToast(L"info", L"干跑测试完成", context.Workspace.LastTestNote.c_str());
                     }
                 }
                 else
                 {
-                    context.MakeNote = L"干跑测试失败。";
+                    context.Workspace.MakeNote = L"干跑测试失败。";
                     Host::LogLine(Log::Level::Warn, L"[YuaExtract] 干跑测试失败：" + error);
                     ShowUiError(context, L"测试当前扩展集失败",
                                 L"测试当前扩展集失败：\r\n" +
@@ -4068,17 +3854,16 @@ namespace
         job.Kind = kind;
         if (kind == JobKind::DryRun && ok)
         {
-            job.Stage = context.LastTestNote;
+            job.Stage = context.Workspace.LastTestNote;
         }
         else if (kind == JobKind::Generate && ok)
         {
-            job.Stage = context.MakeNote;
+            job.Stage = context.Workspace.MakeNote;
         }
         else if (kind == JobKind::StaticHash && ok)
         {
-            job.Stage = context.StageNote;
+            job.Stage = context.Workspace.StageNote;
         }
-        job.Percent = ok ? 100 : 0;
         Bridge::NotifyJob(context);
         job.Kind = JobKind::None;
 
@@ -4096,25 +3881,15 @@ namespace
         Bridge::NotifyUi(context, nullptr);
     }
 
-    // 关窗前的收尾。**超时不等于线程结束**：只有 WAIT_OBJECT_0 才关闭句柄并释放 Job；
-    // 超时就把句柄、Job 与 Lock 原样保留，由调用方保持窗口存活、稍后重试。
-    // 返回 true = 线程已经真正退出，可以安全销毁窗口。
+    // 保留仍在运行的任务，关闭轮询下一拍再试。
     bool TryStopJobForClose(UiContext& context)
     {
-        if (!context.Job.Thread)
+        const bool stopped = context.Job.Lifecycle.TryStop();
+        if (!Bridge::TryStopOnlineWork() || !stopped)
         {
-            return true;
-        }
-        ::InterlockedExchange(&context.Job.Cancel, 1);
-        const DWORD wait = ::WaitForSingleObject(context.Job.Thread, 0u);
-        if (wait != WAIT_OBJECT_0)
-        {
-            SetTaskText(context, L"正在等待后台任务退出……（超时也不会强行结束线程）");
+            SetTaskText(context, L"正在等待后台任务退出……");
             return false;
         }
-        ::CloseHandle(context.Job.Thread);
-        context.Job.Thread = nullptr;
-        context.JobActive = false;
         SetJobInteractionLocked(context, false);
         return true;
     }
@@ -4179,7 +3954,7 @@ namespace
             }
         }
         UpdateStepButtons(context);
-        context.StageNote = std::wstring(L"已选择") + ModeName(mode);
+        context.Workspace.StageNote = std::wstring(L"已选择") + ModeName(mode);
         context.RenderedOverview.clear();
         UpdateHint(context);
         UpdateOverview(context);
@@ -4207,11 +3982,11 @@ namespace
             }
             return;
         }
-        if (!context.ExtractProbe.exists)
+        if (!context.Workspace.ExtractProbe.exists)
         {
             Host::ShowInfo(context.Window,
                            (staticHash ? L"还没有解包结果，先执行步骤2：\r\n" : L"还没有解包结果，先执行步骤1：\r\n") +
-                               context.Paths.ExtractDir);
+                               context.Workspace.Paths.ExtractDir);
             return;
         }
 
@@ -4229,17 +4004,17 @@ namespace
         // RestoreReport.txt。主界面不再自己开线程跑同步还原 —— 那个做法既没法看
         // 中间进度，也没法在跑的时候查看单个封包的明细。
         Restore::WindowOptions options;
-        options.GameDirectory = context.Paths.GameDir;
-        options.SourceDirectory = context.Paths.ExtractDir;
+        options.GameDirectory = context.Workspace.Paths.GameDir;
+        options.SourceDirectory = context.Workspace.Paths.ExtractDir;
         options.HashDirectory = hashDirectory;
-        options.DefaultOutputDirectory = context.Paths.RestoreDir;
+        options.DefaultOutputDirectory = context.Workspace.Paths.RestoreDir;
         options.LogDirectory = Host::LogDirectory();
         options.Owner = context.Window;
 
         context.RestoreWindow = Restore::ShowRestoreWindow(context.Instance, options);
 
         Host::LogLine(Log::Level::Info,
-                      L"[YuaExtract] 步骤3：打开资源名还原窗口 " + context.Paths.ExtractDir);
+                      L"[YuaExtract] 步骤3：打开资源名还原窗口 " + context.Workspace.Paths.ExtractDir);
     }
 
     void OnAuxCheck(UiContext& context)
@@ -4249,20 +4024,14 @@ namespace
             return;
         }
         SyncTargetFromEdit(context);
-        if (context.Paths.GameDir.empty())
+        if (context.Workspace.Paths.GameDir.empty())
         {
             ShowUiInfo(context, L"未选择目标游戏", L"请先选择目标游戏主程序（.exe）。");
             return;
         }
-        // 这是唯一会递归扫盘的入口，显式点击才做。
-        context.RenderedOverview.clear();
+        context.CheckRequested = true;
         RefreshProbes(context, true);
         UpdateOverview(context);
-        Host::LogLine(Log::Level::Info, L"[YuaExtract] 检查状态完成，工作区 " + context.Paths.GameDir);
-        if (Bridge::UsingWebView())
-        {
-            Bridge::NotifyToast(L"info", L"工作区状态已刷新", context.Paths.GameDir.c_str());
-        }
     }
 
     void OnAuxOpenWorkspace(UiContext& context)
@@ -4272,12 +4041,12 @@ namespace
             return;
         }
         SyncTargetFromEdit(context);
-        if (context.Paths.GameDir.empty())
+        if (context.Workspace.Paths.GameDir.empty())
         {
             ShowUiInfo(context, L"未选择目标游戏", L"请先选择目标游戏主程序（.exe）。");
             return;
         }
-        Host::OpenInExplorer(context.Window, context.Paths.GameDir);
+        Host::OpenInExplorer(context.Window, context.Workspace.Paths.GameDir);
     }
 
     void OnAuxOpenRestoreDir(UiContext& context)
@@ -4287,12 +4056,12 @@ namespace
             return;
         }
         SyncTargetFromEdit(context);
-        if (!context.RestoreProbe.exists)
+        if (!context.Workspace.RestoreProbe.exists)
         {
             ShowUiInfo(context, L"还原目录不存在", L"还原目录还不存在，先执行步骤3。");
             return;
         }
-        Host::OpenInExplorer(context.Window, context.Paths.RestoreDir);
+        Host::OpenInExplorer(context.Window, context.Workspace.Paths.RestoreDir);
     }
 
     void OnAuxOpenReport(UiContext& context)
@@ -4302,13 +4071,13 @@ namespace
             return;
         }
         SyncTargetFromEdit(context);
-        if (context.Paths.RestoreReport.empty() ||
-            ::GetFileAttributesW(context.Paths.RestoreReport.c_str()) == INVALID_FILE_ATTRIBUTES)
+        if (context.Workspace.Paths.RestoreReport.empty() ||
+            ::GetFileAttributesW(context.Workspace.Paths.RestoreReport.c_str()) == INVALID_FILE_ATTRIBUTES)
         {
             ShowUiInfo(context, L"还原报告不存在", L"还原报告还不存在，先执行步骤3。");
             return;
         }
-        Host::OpenWithShell(context.Window, context.Paths.RestoreReport);
+        Host::OpenWithShell(context.Window, context.Workspace.Paths.RestoreReport);
     }
 
     void OnAuxClean(UiContext& context)
@@ -4318,7 +4087,7 @@ namespace
             return;
         }
         SyncTargetFromEdit(context);
-        if (context.Paths.GameDir.empty())
+        if (context.Workspace.Paths.GameDir.empty())
         {
             ShowUiInfo(context, L"未选择目标游戏", L"请先选择目标游戏主程序（.exe）。");
             return;
@@ -4332,8 +4101,8 @@ namespace
 
         if (!context.InWebViewRequest &&
             !Host::Confirm(context.Window,
-                           L"将删除以下目录及其全部内容，不可恢复：\r\n\r\n" + context.Paths.ExtractDir +
-                               L"\r\n" + context.Paths.HashDir + L"\r\n" + context.Paths.RestoreDir +
+                           L"将删除以下目录及其全部内容，不可恢复：\r\n\r\n" + context.Workspace.Paths.ExtractDir +
+                               L"\r\n" + context.Workspace.Paths.HashDir + L"\r\n" + context.Workspace.Paths.RestoreDir +
                                L"\r\n\r\n确认清理？",
                            L"清理目录"))
         {
@@ -4342,7 +4111,7 @@ namespace
 
         std::wstring firstError;
         for (const std::wstring& directory :
-             { context.Paths.ExtractDir, context.Paths.HashDir, context.Paths.RestoreDir })
+             { context.Workspace.Paths.ExtractDir, context.Workspace.Paths.HashDir, context.Workspace.Paths.RestoreDir })
         {
             std::wstring error;
             if (!RemoveDirectoryTree(directory, error) && firstError.empty())
@@ -4351,8 +4120,8 @@ namespace
             }
         }
 
-        context.Stage = 0;
-        context.StageNote = L"已清理产物目录（" + TimestampNow() + L"）";
+        context.Workspace.Stage = 0;
+        context.Workspace.StageNote = L"已清理产物目录（" + TimestampNow() + L"）";
         context.RenderedOverview.clear();
         RefreshProbes(context, true);
         UpdateOverview(context);
@@ -4364,7 +4133,7 @@ namespace
         }
         else if (Bridge::UsingWebView())
         {
-            Bridge::NotifyToast(L"info", L"已清理产物目录", context.Paths.GameDir.c_str());
+            Bridge::NotifyToast(L"info", L"已清理产物目录", context.Workspace.Paths.GameDir.c_str());
         }
     }
 
@@ -4375,16 +4144,16 @@ namespace
     {
         if (state == Restore::kStateRunning)
         {
-            context.Stage = 3;
-            context.StageNote = L"正在还原资源名（还原窗口）……";
+            context.Workspace.Stage = 3;
+            context.Workspace.StageNote = L"正在还原资源名（还原窗口）……";
         }
         else
         {
-            context.Stage = 3;
-            context.StageNote = (state == Restore::kStateCompleted ? L"资源名还原完成（" : L"资源名还原结束，有失败项（") +
+            context.Workspace.Stage = 3;
+            context.Workspace.StageNote = (state == Restore::kStateCompleted ? L"资源名还原完成（" : L"资源名还原结束，有失败项（") +
                                 TimestampNow() + L"）";
             Host::LogLine(state == Restore::kStateCompleted ? Log::Level::Info : Log::Level::Warn,
-                          L"[YuaExtract] 还原窗口已结束：" + context.StageNote);
+                          L"[YuaExtract] 还原窗口已结束：" + context.Workspace.StageNote);
             context.RenderedOverview.clear();
             RefreshProbes(context, true);
             UpdateOverview(context);
@@ -4844,7 +4613,7 @@ namespace
             return;
         }
         Host::LogLine(Log::Level::Info, L"[YuaExtract] 模式1 步骤1：加载扩展集 " + context.SelectedPublisher + L"/" +
-                                            context.SelectedTitle + L" → " + context.StaticHashDir);
+                                            context.SelectedTitle + L" → " + context.Workspace.StaticHashDir);
     }
 
     // ---------- 「制作扩展集」页签的动作（设计稿 §8.1） ----------
@@ -4860,11 +4629,11 @@ namespace
         {
             return;
         }
-        if (context.Meta.title.empty())
+        if (context.Workspace.Meta.title.empty())
         {
-            context.Meta.title = ExeStem(exe);
+            context.Workspace.Meta.title = ExeStem(exe);
         }
-        if (context.Meta.publisher.empty())
+        if (context.Workspace.Meta.publisher.empty())
         {
             if (context.InWebViewRequest)
             {
@@ -4879,7 +4648,7 @@ namespace
             return;
         }
         std::wstring error;
-        if (!EnsureDirectory(context.DraftDir, error))
+        if (!EnsureDirectory(context.Workspace.DraftDir, error))
         {
             ShowUiError(context, L"无法准备扩展集草案目录", L"无法准备扩展集草案目录：\r\n" + error);
             return;
@@ -4887,18 +4656,18 @@ namespace
 
         ResetJob(context, JobKind::Generate, L"正在采集并生成扩展集档案……");
         ExtensionSet::GenerateOptions options;
-        options.hashDirectory = context.Paths.HashDir;
+        options.hashDirectory = context.Workspace.Paths.HashDir;
         options.logDirectory = Host::LogDirectory();
-        options.staticKeyDirectory = ExtensionSet::DefaultStaticKeyDirectory(context.Paths.GameDir);
+        options.staticKeyDirectory = ExtensionSet::DefaultStaticKeyDirectory(context.Workspace.Paths.GameDir);
         options.sourceDirectory = EffectiveSourceDirectory(context);
-        options.workspaceRoot = context.Paths.GameDir;
+        options.workspaceRoot = context.Workspace.Paths.GameDir;
         options.targetExe = exe;
-        options.meta = context.Meta;
+        options.meta = context.Workspace.Meta;
         // UI 真正给用户生成时把生成时间写进档案（设计稿 §3 的 META 字段）。
         // 内核默认留空是为了"同一输入重跑逐字节一致"的幂等断言（E-7），那是内核/脚手架的用法。
         options.stampGeneratedAt = true;
         context.Job.GenerateOptions = options;
-        context.Job.ArchivePath = context.DraftArchive;
+        context.Job.ArchivePath = context.Workspace.DraftArchive;
         StartJob(context);
     }
 
@@ -4909,46 +4678,46 @@ namespace
             return;
         }
         SyncTargetFromEdit(context);
-        if (context.Meta.title.empty())
+        if (context.Workspace.Meta.title.empty())
         {
-            context.Meta.title = ExeStem(context.ExePath);
+            context.Workspace.Meta.title = ExeStem(context.Workspace.Paths.GameExe);
         }
-        if (context.Meta.date.empty())
+        if (context.Workspace.Meta.date.empty())
         {
-            context.Meta.date = TodayText();
+            context.Workspace.Meta.date = TodayText();
         }
         // 已经生成过档案时，用档案里的 META 预填，免得用户改完又被旧值覆盖。
-        if (FileExistsAt(context.DraftArchive))
+        if (FileExistsAt(context.Workspace.DraftArchive))
         {
             const ExtensionSet::LoadOptions options = ExtensionSet::ResolveLoadOptions(
-                context.ExePath, Host::LogDirectory(),
-                ExtensionSet::DefaultStaticKeyDirectory(context.Paths.GameDir));
-            const ExtensionSet::LoadResult load = ExtensionSet::LoadArchiveFile(context.DraftArchive, options);
+                context.Workspace.Paths.GameExe, Host::LogDirectory(),
+                ExtensionSet::DefaultStaticKeyDirectory(context.Workspace.Paths.GameDir));
+            const ExtensionSet::LoadResult load = ExtensionSet::LoadArchiveFile(context.Workspace.DraftArchive, options);
             if (load.ok)
             {
-                context.Meta = load.archive.meta;
-                if (context.Meta.title.empty())
+                context.Workspace.Meta = load.archive.meta;
+                if (context.Workspace.Meta.title.empty())
                 {
-                    context.Meta.title = ExeStem(context.ExePath);
+                    context.Workspace.Meta.title = ExeStem(context.Workspace.Paths.GameExe);
                 }
-                if (context.Meta.date.empty())
+                if (context.Workspace.Meta.date.empty())
                 {
-                    context.Meta.date = TodayText();
+                    context.Workspace.Meta.date = TodayText();
                 }
             }
         }
 
-        ExtensionSet::Meta edited = context.Meta;
+        ExtensionSet::Meta edited = context.Workspace.Meta;
         if (!EditMetaDialog(context, edited))
         {
             return;
         }
-        context.Meta = edited;
-        context.MakeNote = L"扩展集信息已更新（" + TimestampNow() + L"）";
+        context.Workspace.Meta = edited;
+        context.Workspace.MakeNote = L"扩展集信息已更新（" + TimestampNow() + L"）";
         context.RenderedOverview.clear();
         UpdateOverview(context);
 
-        if (FileExistsAt(context.DraftArchive))
+        if (FileExistsAt(context.Workspace.DraftArchive))
         {
             Host::ShowInfo(context.Window,
                            L"扩展集信息已更新。\r\n\r\n档案里写着的还是上一次生成时的值 —— "
@@ -4967,12 +4736,12 @@ namespace
             return;
         }
         SyncTargetFromEdit(context);
-        if (!FileExistsAt(context.DraftArchive))
+        if (!FileExistsAt(context.Workspace.DraftArchive))
         {
             ShowUiInfo(context, L"尚未生成扩展集档案",
                        L"还没有当前游戏的扩展集档案，先执行「生成当前游戏扩展集」。\r\n\r\n" +
-                           (context.DraftArchive.empty() ? std::wstring(L"（未选择目标游戏）")
-                                                         : context.DraftArchive));
+                           (context.Workspace.DraftArchive.empty() ? std::wstring(L"（未选择目标游戏）")
+                                                         : context.Workspace.DraftArchive));
             return;
         }
         const std::wstring source = EffectiveTestDirectory(context);
@@ -4986,9 +4755,9 @@ namespace
 
         ResetJob(context, JobKind::DryRun, L"正在只读干跑（不复制、不重命名任何文件）……");
         context.Job.LoadOptions = ExtensionSet::ResolveLoadOptions(
-            context.ExePath, Host::LogDirectory(),
-            ExtensionSet::DefaultStaticKeyDirectory(context.Paths.GameDir));
-        context.Job.ArchivePath = context.DraftArchive;
+            context.Workspace.Paths.GameExe, Host::LogDirectory(),
+            ExtensionSet::DefaultStaticKeyDirectory(context.Workspace.Paths.GameDir));
+        context.Job.ArchivePath = context.Workspace.DraftArchive;
         context.Job.DryRunOptions.sourceDirectory = source;
         StartJob(context);
     }
@@ -5000,18 +4769,18 @@ namespace
             return;
         }
         SyncTargetFromEdit(context);
-        if (context.DraftDir.empty())
+        if (context.Workspace.DraftDir.empty())
         {
             ShowUiInfo(context, L"未选择目标游戏", L"请先选择目标游戏主程序（.exe）。");
             return;
         }
         std::wstring error;
-        if (!EnsureDirectory(context.DraftDir, error))
+        if (!EnsureDirectory(context.Workspace.DraftDir, error))
         {
             ShowUiError(context, L"无法创建草稿目录", error);
             return;
         }
-        Host::OpenInExplorer(context.Window, context.DraftDir);
+        Host::OpenInExplorer(context.Window, context.Workspace.DraftDir);
     }
 
     void OnSetInstall(UiContext& context)
@@ -5021,12 +4790,12 @@ namespace
             return;
         }
         SyncTargetFromEdit(context);
-        if (!FileExistsAt(context.DraftArchive))
+        if (!FileExistsAt(context.Workspace.DraftArchive))
         {
             ShowUiInfo(context, L"尚未生成扩展集档案",
                        L"还没有当前游戏的扩展集档案，先执行「生成当前游戏扩展集」。\r\n\r\n" +
-                           (context.DraftArchive.empty() ? std::wstring(L"（未选择目标游戏）")
-                                                         : context.DraftArchive));
+                           (context.Workspace.DraftArchive.empty() ? std::wstring(L"（未选择目标游戏）")
+                                                         : context.Workspace.DraftArchive));
             return;
         }
         if (context.LibraryRoot.empty())
@@ -5036,23 +4805,23 @@ namespace
         std::wstring error;
         // 库目录的创建 / 回滚交给内核事务：UI 先建目录会在失败回滚后留下一个空目录，
         // 而用户看到的却是"什么都没装"。失败原因一律以内核 error 为准。
-        if (!ExtensionSet::InstallToLibrary(context.LibraryRoot, context.DraftArchive, error))
+        if (!ExtensionSet::InstallToLibrary(context.LibraryRoot, context.Workspace.DraftArchive, error))
         {
             ShowUiError(context, L"安装到扩展集库失败",
                         L"安装到扩展集库失败：\r\n" +
                             (error.empty() ? std::wstring(L"（内核没有给出原因）") : error));
             return;
         }
-        context.MakeNote = L"已安装到扩展集库：" + context.LibraryRoot + L"（" + TimestampNow() + L"）";
-        Host::LogLine(Log::Level::Info, L"[YuaExtract] 安装扩展集：" + context.MakeNote);
+        context.Workspace.MakeNote = L"已安装到扩展集库：" + context.LibraryRoot + L"（" + TimestampNow() + L"）";
+        Host::LogLine(Log::Level::Info, L"[YuaExtract] 安装扩展集：" + context.Workspace.MakeNote);
         RefreshLibrary(context);
         context.RenderedOverview.clear();
         UpdateOverview(context);
         Bridge::NotifyUi(context, nullptr);
         ShowUiInfo(context, L"已安装到扩展集库",
                    L"已安装到扩展集库：\r\n" + context.LibraryRoot + L"\r\n\r\n会社 / 作品：" +
-                       (context.Meta.publisher.empty() ? std::wstring(L"（未填）") : context.Meta.publisher) +
-                       L" / " + (context.Meta.title.empty() ? std::wstring(L"（未填）") : context.Meta.title) +
+                       (context.Workspace.Meta.publisher.empty() ? std::wstring(L"（未填）") : context.Workspace.Meta.publisher) +
+                       L" / " + (context.Workspace.Meta.title.empty() ? std::wstring(L"（未填）") : context.Workspace.Meta.title) +
                        L"\r\n\r\n首页「该作扩展集提取」现在可以选到它了。");
     }
 
@@ -5087,8 +4856,8 @@ namespace
         {
             return;
         }
-        context.SourceOverride = chosen;
-        context.MakeNote = L"采集来源目录已改为：" + chosen + L"（只影响本次会话）";
+        context.Workspace.SourceOverride = chosen;
+        context.Workspace.MakeNote = L"采集来源目录已改为：" + chosen + L"（只影响本次会话）";
         context.RenderedOverview.clear();
         UpdateOverview(context);
     }
@@ -5105,8 +4874,8 @@ namespace
         {
             return;
         }
-        context.TestSourceOverride = chosen;
-        context.MakeNote = L"测试来源目录已改为：" + chosen + L"（只影响本次会话）";
+        context.Workspace.TestSourceOverride = chosen;
+        context.Workspace.MakeNote = L"测试来源目录已改为：" + chosen + L"（只影响本次会话）";
         context.RenderedOverview.clear();
         UpdateOverview(context);
     }
@@ -5835,7 +5604,7 @@ namespace
     // 手工建控件 + 自己跑一段模态消息循环。放在这里是因为它直接用 CreateButton。
     //
     // 与图2 的两处不同，都是设计稿明确要求的：
-    //   1. 网络动作（拉索引 / 下载）跑在**后台线程**，进度走自己的私有消息 ——
+    //   1. 网络动作（拉索引 / 下载）跑在**后台线程**，进度由弹窗定时器采样 ——
     //      绝不在界面线程里同步联网：一次连接超时就是几十秒的假死；
     //   2. **弹窗必须显示当前基址**（§14.5）：基址可换镜像，不显示的话
     //      "点了没反应却不知道在打哪个地址"。
@@ -5851,30 +5620,14 @@ namespace
         std::wstring EffectiveBase;
         std::vector<ExtensionSet::LibraryEntry> Entries; // 远端索引
         OnlineJob Job;
-        bool JobActive = false;
-        unsigned int NextJobId = 0;
         // 已确认关闭、但联网线程还没真正退出：窗口保持存活，定时器轮询句柄。
         bool ClosePending = false;
         bool Closing = false;
         bool JobDoneUi = false;
 
-        ~OnlineDialogState()
-        {
-            if (Job.Thread)
-            {
-                ::CloseHandle(Job.Thread);
-                Job.Thread = nullptr;
-            }
-            if (Job.LockReady)
-            {
-                ::DeleteCriticalSection(&Job.Lock);
-                Job.LockReady = false;
-            }
-        }
     };
 
-    // 弹窗状态由 shared_ptr 持有：窗口先销毁、联网线程还没退出时，线程自己那份引用
-    // 保证 State 不会析构；线程结束后最后一个引用释放，才拆锁。
+    // 异常退出消息循环时，线程自己持有的一份引用保证结果对象仍有效。
     struct OnlineDialogHost
     {
         std::shared_ptr<OnlineDialogState> State;
@@ -5954,7 +5707,7 @@ namespace
     // 跑任务时**不动**状态栏：那是进度与结论的位置，正有东西在写它。
     void UpdateOnlineBaseLine(OnlineDialogState& state, const std::wstring& note)
     {
-        if (state.JobActive)
+        if (state.Job.Lifecycle.Active())
         {
             return;
         }
@@ -5971,7 +5724,7 @@ namespace
     // 关闭挂起、正在关闭、结论框模态期间一律不许重入 shared job。
     bool OnlineActionBlocked(const OnlineDialogState& state)
     {
-        return state.JobActive || state.ClosePending || state.Closing || state.JobDoneUi;
+        return state.Job.Lifecycle.Active() || state.ClosePending || state.Closing || state.JobDoneUi;
     }
 
     // 下载任务即使 worker job.Ok=true，只要本次被取消 / 关窗挂起 / 正在关闭 /
@@ -5994,8 +5747,7 @@ namespace
     // 可能新到达的取消信号。生产 InstallVerifiedArchive 与 headless 测试共用。
     bool OnlineInstallRecheckAborts(const OnlineDialogState& state, const OnlineJob& job)
     {
-        const bool cancelled =
-            ::InterlockedCompareExchange(const_cast<volatile LONG*>(&job.Cancel), 0, 0) != 0;
+        const bool cancelled = job.Lifecycle.Cancelled();
         return OnlineDownloadMustSkipInstall(state, OnlineJobKind::Download, cancelled,
                                              false /* includeDoneUi */);
     }
@@ -6085,22 +5837,6 @@ namespace
         return cancelled ? std::wstring(L"已取消。") : std::wstring(L"（没有给出原因）");
     }
 
-    void SetOnlineJobStage(OnlineJob& job, unsigned int percent, const std::wstring& stage)
-    {
-        if (job.LockReady)
-        {
-            ::EnterCriticalSection(&job.Lock);
-        }
-        job.Percent = static_cast<LONG>(percent);
-        job.Stage = stage;
-        if (job.LockReady)
-        {
-            ::LeaveCriticalSection(&job.Lock);
-        }
-    }
-
-    // 任务线程。只碰 OnlineJob 与 PostMessage，不碰任何控件。
-    //
     // **下载任务不做入库**：入库前可能要问用户"要不要覆盖本地那份"（§14.4 第 7 条），
     // 而确认框是模态的 —— 在任务线程里弹模态框会把那个线程卡在 UI 里，进度与取消全乱套。
     // 所以这里只做"拿到字节 + 校验"，决策与入库回界面线程做。
@@ -6108,27 +5844,16 @@ namespace
     {
         // 线程自己持有一份 State 引用：窗口先关掉也不会把正在写的对象析构掉。
         std::unique_ptr<OnlineThreadContext> context(static_cast<OnlineThreadContext*>(parameter));
-        OnlineDialogState* state = context->State.get();
-        OnlineJob& job = state->Job;
-        const HWND notify = state->Window;
-        const unsigned int jobId = job.Id;
-
-        const auto cancelled = [&job](void) -> bool
-        {
-            return ::InterlockedCompareExchange(&job.Cancel, 0, 0) != 0;
-        };
-        const auto progress = [&job, notify, jobId](int percent, const std::wstring& stage)
-        {
-            SetOnlineJobStage(job, percent < 0 ? 0u : static_cast<unsigned int>(percent), stage);
-            ::PostMessageW(notify, kOnlineProgressMessage, jobId, 0);
-        };
-
-        Online::Request request;
-        request.cancel = cancelled;
-        request.progress = progress;
-
+        OnlineJob& job = context->State->Job;
         try
         {
+            Online::Request request;
+            const auto cancelled = [&job] { return job.Lifecycle.Cancelled(); };
+            request.cancel = cancelled;
+            request.progress = [&job](int percent, const std::wstring& stage)
+            {
+                job.Lifecycle.Report(percent < 0 ? 0u : static_cast<unsigned int>(percent), stage);
+            };
             switch (job.Kind)
             {
                 case OnlineJobKind::FetchIndex:
@@ -6176,8 +5901,6 @@ namespace
             job.Error = L"联网任务抛出未知异常。";
         }
 
-        ::InterlockedExchange(&job.Done, 1);
-        ::PostMessageW(notify, kOnlineDoneMessage, jobId, 0);
         return 0;
     }
 
@@ -6193,10 +5916,6 @@ namespace
             return false; // 关闭挂起 / 结论框期间绝不重入 shared job
         }
         OnlineJob& job = state.Job;
-        job.Id = ++state.NextJobId;
-        ::InterlockedExchange(&job.Cancel, 0);
-        ::InterlockedExchange(&job.Done, 0);
-        ::InterlockedExchange(&job.Percent, 0);
         job.Ok = false;
         job.Error.clear();
         auto* threadContext = new (std::nothrow) OnlineThreadContext{ statePtr };
@@ -6206,38 +5925,15 @@ namespace
             Host::ShowError(state.Window, L"内存不足，启动联网任务失败。");
             return false;
         }
-        job.Thread = ::CreateThread(nullptr, 0u, OnlineJobThreadProc, threadContext, 0u, nullptr);
-        if (!job.Thread)
+        if (!job.Lifecycle.Start(state.Window, OnlineJobThreadProc, threadContext, job.Stage))
         {
             delete threadContext;
             job.Kind = OnlineJobKind::None;
             Host::ShowError(state.Window, L"启动联网任务线程失败。");
             return false;
         }
-        // 降一档优先级：下载是纯 I/O，不该跟界面重绘抢 CPU。
-        ::SetThreadPriority(job.Thread, THREAD_PRIORITY_BELOW_NORMAL);
-        state.JobActive = true;
         RefreshOnlineButtons(state);
         SetOnlineProgress(state, 0);
-        return true;
-    }
-
-    // 收线程。只有 WAIT_OBJECT_0 才关闭句柄并认为线程真的结束了；
-    // 超时保留句柄 / State（shared_ptr 仍由线程持有），窗口保持打开，由定时器重试。
-    bool TryStopOnlineJob(OnlineDialogState& state)
-    {
-        if (!state.Job.Thread)
-        {
-            return true;
-        }
-        ::InterlockedExchange(&state.Job.Cancel, 1);
-        if (::WaitForSingleObject(state.Job.Thread, 0u) != WAIT_OBJECT_0)
-        {
-            return false;
-        }
-        ::CloseHandle(state.Job.Thread);
-        state.Job.Thread = nullptr;
-        state.JobActive = false;
         return true;
     }
 
@@ -6606,32 +6302,13 @@ namespace
         Host::ShowInfo(state.Window, text);
     }
 
-    void OnOnlineJobDone(OnlineDialogState& state, unsigned int jobId)
+    void OnOnlineJobDone(OnlineDialogState& state)
     {
         OnlineJob& job = state.Job;
-        if (job.Id != jobId)
-        {
-            return; // 上一轮联网任务迟到的完成消息（generation 不匹配）
-        }
-        if (!state.JobActive)
-        {
-            // 关闭路径已经 join 过线程、清过句柄。这里仍要兜底清一次本次 owned 暂存，
-            // 且绝不再进 Install；不能因为 JobActive=false 就跳过 cleanup。
-            Online::CleanupStaging(job.StagingDirectory);
-            return;
-        }
-        if (job.Thread)
-        {
-            ::WaitForSingleObject(job.Thread, INFINITE);
-            ::CloseHandle(job.Thread);
-            job.Thread = nullptr;
-        }
-        state.JobActive = false;
-
         const OnlineJobKind kind = job.Kind;
         const bool ok = job.Ok;
         const std::wstring error = job.Error;
-        const bool cancelled = ::InterlockedCompareExchange(&job.Cancel, 0, 0) != 0;
+        const bool cancelled = job.Lifecycle.Cancelled();
         // 必须在 DoneUiGuard 之前判断：guard 会把 JobDoneUi 置 true，而它们语义不同
         //（一个是"本条 Done 之前用户/关闭流程的状态"，一个是"本条 Done 正在弹模态框"）。
         const bool skipInstall = OnlineDownloadMustSkipInstall(state, kind, cancelled);
@@ -6744,7 +6421,7 @@ namespace
     void CloseOnlineDialog(OnlineDialogHost& host)
     {
         OnlineDialogState& state = *host.State;
-        if (state.Closing)
+        if (state.Closing || state.ClosePending)
         {
             return;
         }
@@ -6755,18 +6432,21 @@ namespace
             ::SetTimer(state.Window, kClosePollTimerId, kClosePollIntervalMs, nullptr);
             return;
         }
-        if (state.JobActive)
+        if (state.Job.Lifecycle.Active())
         {
+            // 确认框会泵消息；暂缓接收任务结果，防止在关闭确认期间进入下一阶段。
+            state.Closing = true;
             if (!Host::Confirm(state.Window,
                                L"联网任务还在跑（拉索引 / 下载）。关闭这个窗口会中止它。\r\n\r\n"
                                L"已经装进库的扩展集不受影响，未装进去的临时文件会被清掉。\r\n\r\n确认关闭？",
                                L"确认关闭"))
             {
+                state.Closing = false;
                 return;
             }
+            state.Closing = false;
             Host::LogLine(Log::Level::Warn, L"[YuaExtract] 在线更新：用户关闭弹窗，已中止联网任务");
-            ::InterlockedExchange(&state.Job.Cancel, 1);
-            if (!TryStopOnlineJob(state))
+            if (!state.Job.Lifecycle.TryStop())
             {
                 // 线程还没退出：窗口与 State 都保持存活，等它真正结束后再销毁。
                 state.ClosePending = true;
@@ -6923,41 +6603,28 @@ namespace
                 }
                 break;
             }
-            case kOnlineProgressMessage:
-            {
-                OnlineJob& job = state->Job;
-                if (!state->JobActive || job.Id != static_cast<unsigned int>(wParam))
-                {
-                    return 0; // 上一轮任务的迟到进度
-                }
-                unsigned int percent = 0u;
-                std::wstring stage;
-                if (job.LockReady)
-                {
-                    ::EnterCriticalSection(&job.Lock);
-                }
-                percent = static_cast<unsigned int>(job.Percent);
-                stage = job.Stage;
-                if (job.LockReady)
-                {
-                    ::LeaveCriticalSection(&job.Lock);
-                }
-                SetOnlineProgress(*state, percent);
-                if (!stage.empty())
-                {
-                    wchar_t buffer[32]{};
-                    ::swprintf_s(buffer, L"%u%%", percent);
-                    SetOnlineStatus(*state, stage + L"（" + buffer + L"）");
-                }
-                return 0;
-            }
-            case kOnlineDoneMessage:
-            {
-                OnOnlineJobDone(*state, static_cast<unsigned int>(wParam));
-                return 0;
-            }
             case WM_TIMER:
             {
+                auto& lifecycle = state->Job.Lifecycle;
+                if (lifecycle.Matches(wParam))
+                {
+                    if (state->Closing || state->ClosePending || state->JobDoneUi) return 0;
+                    if (lifecycle.TryFinish(wParam))
+                    {
+                        OnOnlineJobDone(*state);
+                        return 0;
+                    }
+                    DesktopProgress progress;
+                    if (lifecycle.TakeProgress(progress))
+                    {
+                        SetOnlineProgress(*state, progress.Percent);
+                        if (!progress.Stage.empty())
+                        {
+                            SetOnlineStatus(*state, progress.Stage + L"（" + std::to_wstring(progress.Percent) + L"%）");
+                        }
+                    }
+                    return 0;
+                }
                 if (wParam != kClosePollTimerId || !state->ClosePending)
                 {
                     break;
@@ -6966,7 +6633,7 @@ namespace
                 {
                     return 0;
                 }
-                if (!TryStopOnlineJob(*state))
+                if (!lifecycle.TryStop())
                 {
                     return 0;
                 }
@@ -7037,8 +6704,6 @@ namespace
         // 它是**归一化之后**的值：配置里写的是 http/ftp 时它就在这里变成空串，
         // 所以弹窗显示基址用的是另一条路（ConfiguredEndpointText 的原文），两者不要混用。
         state.EffectiveBase = Online::ResolveRepositoryBase();
-        ::InitializeCriticalSection(&state.Job.Lock);
-        state.Job.LockReady = true;
 
         RECT rect{ 0, 0, kOnlineDialogWidth, kOnlineDialogHeight };
         ::AdjustWindowRectEx(&rect, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, 0);
@@ -7048,7 +6713,6 @@ namespace
                                         context.Instance, &host);
         if (!dialog)
         {
-            // state 是 shared_ptr：worker 若已起来也持有引用，锁由最后一个引用释放时拆掉。
             Host::ShowError(context.Window, L"无法创建「在线更新」窗口。");
             return;
         }
@@ -7084,18 +6748,8 @@ namespace
             }
         }
 
-        // 循环退出时如果线程还活着，**不销毁它正在写的 State**：worker 的
-        // OnlineThreadContext 持有 shared_ptr。这里最多等一小会儿收句柄；
-        // 等不到就保持原样返回，最后一个引用释放时才拆锁、析构。
-        if (state.Job.Thread)
-        {
-            ::InterlockedExchange(&state.Job.Cancel, 1);
-            if (::WaitForSingleObject(state.Job.Thread, 1000) == WAIT_OBJECT_0)
-            {
-                ::CloseHandle(state.Job.Thread);
-                state.Job.Thread = nullptr;
-            }
-        }
+        // 异常退出时保留 worker 自己持有的 state 引用，防止窗口先销毁造成悬空访问。
+        state.Job.Lifecycle.TryStop();
         if (!state.Done && ::IsWindow(dialog))
         {
             ::DestroyWindow(dialog);
@@ -7112,7 +6766,7 @@ namespace
             return;
         }
         std::wstring text;
-        if (context.Paths.GameDir.empty())
+        if (context.Workspace.Paths.GameDir.empty())
         {
             text = L"提示：先选择游戏主程序；也可以把 .exe 直接拖到本窗口。";
         }
@@ -7217,11 +6871,7 @@ namespace
                 context->CanvasBrush = ::CreateSolidBrush(kColorBgCanvas);
                 context->LogBrush = ::CreateSolidBrush(kColorLogBackground);
 
-                ::InitializeCriticalSection(&context->Job.Lock);
-                context->Job.LockReady = true;
-
                 CreateControls(*context);
-                RefreshSetPaths(*context);
                 RefreshLibrary(*context);
                 // 默认仍是「传统动态模式」：老用户的既有行为不变，要新模式自己点。
                 ApplyMode(*context, ActiveMode::Classic);
@@ -7404,8 +7054,18 @@ namespace
                 return reinterpret_cast<LRESULT>(context->WhiteBrush);
             }
 
+            case kWorkspaceReady:
+                ReceiveWorkspaceProbe(*context);
+                return 0;
+
             case WM_TIMER:
             {
+                if (context->Job.Lifecycle.Matches(wParam))
+                {
+                    PollJob(*context, wParam);
+                    return 0;
+                }
+                if (Bridge::PollOnlineWork(*context, wParam)) return 0;
                 if (wParam == kBatchPollTimerId)
                 {
                     Bridge::PollBatch(*context);
@@ -7445,6 +7105,7 @@ namespace
                 {
                     break;
                 }
+                ReceiveWorkspaceProbe(*context); // 通知丢失时也能回收结果。
                 if (context->RestoreWindow && !::IsWindow(context->RestoreWindow))
                 {
                     // 还原窗口自己关掉了：清句柄并刷一次概览，让"下一步"提示重新出现。
@@ -7452,7 +7113,7 @@ namespace
                     context->RenderedOverview.clear();
                     UpdateOverview(*context);
                 }
-                else if (CheapStateChanged(*context))
+                else if (context->Workspace.PresenceChanged())
                 {
                     // 目录出现/消失是便宜的判断；真正递归统计交给「检查状态」。
                     RefreshProbes(*context, false);
@@ -7461,18 +7122,6 @@ namespace
                 }
                 UpdateHint(*context);
                 UpdateLogView(*context);
-                return 0;
-            }
-
-            case kSetProgressMessage:
-            {
-                OnJobProgress(*context, static_cast<unsigned int>(wParam));
-                return 0;
-            }
-
-            case kSetDoneMessage:
-            {
-                OnJobDone(*context, static_cast<unsigned int>(wParam));
                 return 0;
             }
 
@@ -7487,13 +7136,6 @@ namespace
             {
                 // 后台线程只入队；真正的 PostWebMessageAsJson 必须在这里（UI 线程）做。
                 Bridge::HandlePush(*context);
-                return 0;
-            }
-
-            case Bridge::kWorkMessage:
-            {
-                // 在线更新的后台线程跑完了：在这里落地安装结果、刷新库。
-                Bridge::HandleWork(*context, lParam);
                 return 0;
             }
 
@@ -7533,14 +7175,7 @@ namespace
                     case IDC_YUA_EXE_EDIT:
                         if (HIWORD(wParam) == EN_KILLFOCUS)
                         {
-                            if (RejectIfTargetChangeBusy(*context, L"切换目标游戏"))
-                            {
-                                return 0;
-                            }
                             SyncTargetFromEdit(*context);
-                            RefreshProbes(*context, true);
-                            context->RenderedOverview.clear();
-                            UpdateOverview(*context);
                         }
                         return 0;
 
@@ -7604,7 +7239,7 @@ namespace
                         if (context->Mode == ActiveMode::SetExtract)
                         {
                             // 还原内核零改动：只把映射目录换成 StaticHash_Output（设计稿 §7）。
-                            OnStep3(*context, context->StaticHashDir, true);
+                            OnStep3(*context, context->Workspace.StaticHashDir, true);
                         }
                         else if (context->Mode == ActiveMode::SetCrack)
                         {
@@ -7612,7 +7247,7 @@ namespace
                         }
                         else
                         {
-                            OnStep3(*context, context->Paths.HashDir, false);
+                            OnStep3(*context, context->Workspace.Paths.HashDir, false);
                         }
                         return 0;
 
@@ -7661,9 +7296,9 @@ namespace
                         return 0;
 
                     case IDC_YUA_TASK_CANCEL:
-                        if (context->JobActive)
+                        if (context->Job.Lifecycle.Active())
                         {
-                            ::InterlockedExchange(&context->Job.Cancel, 1);
+                            context->Job.Lifecycle.Cancel();
                             SetTaskText(*context, L"正在取消……（内核按条检查取消标志）");
                             Host::LogLine(Log::Level::Warn, L"[YuaExtract] 已请求取消后台任务");
                         }
@@ -7761,7 +7396,7 @@ namespace
                     ::SetTimer(hwnd, kClosePollTimerId, kClosePollIntervalMs, nullptr);
                     return 0;
                 }
-                if (context->JobActive)
+                if (context->Job.Lifecycle.Active() || Bridge::OnlineWorkActive())
                 {
                     if (Bridge::UsingWebView() && !Bridge::CloseConfirmed())
                     {
@@ -7769,28 +7404,26 @@ namespace
                         Bridge::RequestConfirm(
                             L"close-app",
                             L"确认关闭",
-                            L"后台任务还在跑（生成扩展集 / 生成静态 Hash 表 / 干跑测试）。"
+                            L"后台任务仍在运行。"
                             L"关闭主程序会中止它（已经写出的文件保留）。\r\n\r\n确认关闭？",
                             L"确认关闭",
                             L"取消",
                             true);
                         return 0;
                     }
-                    // 生成 / 静态 Hash 表 / 干跑都跑在自己的线程里，关窗前必须问一句。
                     if (!Bridge::CloseConfirmed() &&
                         !Host::Confirm(hwnd,
-                                       L"后台任务还在跑（生成扩展集 / 生成静态 Hash 表 / 干跑测试）。"
+                                       L"后台任务仍在运行。"
                                        L"关闭主程序会中止它（已经写出的文件保留）。\r\n\r\n确认关闭？",
                                        L"确认关闭"))
                     {
                         context->Closing = false;
                         return 0;
                     }
-                    ::InterlockedExchange(&context->Job.Cancel, 1);
                     if (!TryStopJobForClose(*context))
                     {
                         // 取消是按条检查的，给线程一点时间真正退出；窗口保持打开，
-                        // 句柄 / Job / Lock 全部保留，等它退出后由定时器重新走关闭流程。
+                        // 任务和句柄仍由窗口持有，等它退出后由定时器重新走关闭流程。
                         context->ClosePending = true;
                         SetTaskText(*context, L"正在等待后台任务退出……（不会强行结束线程）");
                         ::SetTimer(hwnd, kClosePollTimerId, kClosePollIntervalMs, nullptr);
@@ -7809,17 +7442,12 @@ namespace
             case WM_DESTROY:
             {
                 ::KillTimer(hwnd, kRefreshTimerId);
+                context->Probes.Stop();
                 ::KillTimer(hwnd, kClosePollTimerId);
                 ::KillTimer(hwnd, kBatchPollTimerId);
                 context->Batch.Shutdown();
-                // WM_CLOSE 正常路径已经 join 过线程；这里只做兜底。**绝不**在线程还活着时
-                // 释放 Lock / context：如果 0 等待拿不到，就保留句柄与 Lock，让进程退出时
-                // 一并结束。TerminateThread 会把线程丢在持锁状态，坚决不用。
-                if (!TryStopJobForClose(*context))
-                {
-                    Host::LogLine(Log::Level::Error,
-                                  L"[YuaExtract] WM_DESTROY 时后台线程仍在运行；保留线程句柄与锁，不释放活动对象");
-                }
+                // 异常销毁时也要发出取消，消息循环退出后等线程真正结束。
+                TryStopJobForClose(*context);
                 if (context->RestoreWindow && ::IsWindow(context->RestoreWindow))
                 {
                     Restore::CloseRestoreWindow(context->RestoreWindow);
@@ -7828,22 +7456,12 @@ namespace
                         context->RestoreWindow = nullptr;
                     }
                 }
-                if (context->Job.Thread == nullptr && context->Job.LockReady)
-                {
-                    ::DeleteCriticalSection(&context->Job.Lock);
-                    context->Job.LockReady = false;
-                }
-                // worker 还活着时它仍可能读 context.Job（Stage/Percent 等）。此时宁可让
-                // UI 资源短暂泄漏到进程退出，也不能释放任何它可能触碰的东西。
-                if (context->Job.Thread == nullptr)
-                {
-                    if (context->FontUi) ::DeleteObject(context->FontUi);
-                    if (context->FontBold) ::DeleteObject(context->FontBold);
-                    if (context->FontMono) ::DeleteObject(context->FontMono);
-                    if (context->WhiteBrush) ::DeleteObject(context->WhiteBrush);
-                    if (context->CanvasBrush) ::DeleteObject(context->CanvasBrush);
-                    if (context->LogBrush) ::DeleteObject(context->LogBrush);
-                }
+                if (context->FontUi) ::DeleteObject(context->FontUi);
+                if (context->FontBold) ::DeleteObject(context->FontBold);
+                if (context->FontMono) ::DeleteObject(context->FontMono);
+                if (context->WhiteBrush) ::DeleteObject(context->WhiteBrush);
+                if (context->CanvasBrush) ::DeleteObject(context->CanvasBrush);
+                if (context->LogBrush) ::DeleteObject(context->LogBrush);
                 Bridge::Detach();
                 ::PostQuitMessage(0);
                 return 0;
@@ -7948,25 +7566,14 @@ int RunMainWindow(HINSTANCE instance, const std::wstring& initialExe)
         ::DispatchMessageW(&message);
     }
 
-    // WM_QUIT / GetMessage 失败不会走 WM_CLOSE 的 join 流程。这里兜底：
-    // 先请求取消并**有界安全等待** worker 真正退出（不 TerminateThread）；
-    // 等不到才 ExitProcess —— 静态 UiContext 绝不能在线程还读它时开始析构。
-    if (context.Job.Thread)
+    // WM_QUIT / GetMessage 失败可能跳过 WM_CLOSE。先发出取消，再等待退出，
+    // 避免静态上下文析构时仍有线程读写任务对象。
+    context.Job.Lifecycle.Cancel();
+    Bridge::TryStopOnlineWork();
+    if (!context.Job.Lifecycle.TryStop(15000u) || !Bridge::TryStopOnlineWork(15000u))
     {
-        ::InterlockedExchange(&context.Job.Cancel, 1);
-        const DWORD wait = ::WaitForSingleObject(context.Job.Thread, 15000u);
-        if (wait == WAIT_OBJECT_0)
-        {
-            ::CloseHandle(context.Job.Thread);
-            context.Job.Thread = nullptr;
-            context.JobActive = false;
-        }
-        else
-        {
-            Host::LogLine(Log::Level::Error,
-                          L"[YuaExtract] 消息循环退出时后台线程仍未退出；使用 ExitProcess 避免静态上下文析构与线程读写竞争");
-            ::ExitProcess(static_cast<UINT>(exitCode));
-        }
+        Host::LogLine(Log::Level::Error, L"[YuaExtract] 消息循环退出后等待后台线程超时");
+        ::ExitProcess(static_cast<UINT>(exitCode));
     }
     return exitCode;
 }

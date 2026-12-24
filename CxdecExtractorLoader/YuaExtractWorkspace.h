@@ -49,6 +49,9 @@ namespace Yua
         bool cancelled = false;
     };
 
+    // 仅查询根目录属性；适用于工作区切换后先显示存在性，不枚举任何条目。
+    DirProbe ProbeDirectoryPresence(const std::wstring& directory);
+
     // cancelRequested 可为空。deep=true 时递归；重解析点（junction/symlink）目录
     // 只计一个条目、不跟进去，避免循环与越界统计。
     DirProbe ProbeDirectory(const std::wstring& directory, bool deep,

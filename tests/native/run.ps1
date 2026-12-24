@@ -68,6 +68,19 @@ try {
 
     Push-Location -LiteralPath $work
     try {
+        Write-Host 'Desktop protocol, tasks and workspace probes'
+        Build-Test 'desktop-protocol' @()
+        $samples = Join-Path $work 'protocol.json'
+        Invoke-Checked 'node' @((Join-Path $repository 'yua-shell/tests/protocol.samples.mjs'), $samples)
+        Invoke-Checked '.\desktop-protocol.exe' @($samples)
+        Build-Test 'desktop-job' @((Join-Path $repository 'CxdecExtractorLoader/DesktopJob.cpp')) @('user32.lib')
+        Invoke-Checked '.\desktop-job.exe' @()
+        $workspaceSources = @('Common/path.cpp', 'CxdecExtractorLoader/YuaExtractWorkspace.cpp',
+            'CxdecExtractorLoader/DesktopWorkspace.cpp', 'CxdecExtractorLoader/WorkspaceProbeService.cpp') |
+            ForEach-Object { Join-Path $repository $_ }
+        Build-Test 'workspace-probe' $workspaceSources
+        Invoke-Checked '.\workspace-probe.exe' @()
+
         Write-Host 'Host session lifecycle'
         Build-Test 'host-lifecycle' @() @('advapi32.lib', 'user32.lib')
         $fixture = Join-Path $work 'fixture.xp3'

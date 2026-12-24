@@ -1,7 +1,7 @@
 #pragma once
 
 // Single product-version source, usable by C++, rc.exe and release scripts.
-#define YUA_PRODUCT_VERSION(F) F(1, 3, 3)
+#define YUA_PRODUCT_VERSION(F) F(1, 4, 0)
 
 #define YUA_VERSION_DOTTED(major, minor, patch) major.minor.patch
 #define YUA_VERSION_NUMERIC(major, minor, patch) major, minor, patch, 0

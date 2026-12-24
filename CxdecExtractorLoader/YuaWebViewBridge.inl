@@ -16,535 +16,13 @@
 
 namespace Bridge
 {
+    using namespace DesktopProtocol;
+
     constexpr UINT kPushMessage = WM_APP + 0x5D0; // UI 线程派发队列里的 HostEvent
-    constexpr UINT kWorkMessage = WM_APP + 0x5D1; // 后台网络任务完成，回 UI 线程收尾
-    constexpr size_t kMaxMessageBytes = 262144;   // 单条 JS→C++ 消息上限（256 KiB）
     constexpr wchar_t kVirtualHost[] = L"yua.local";
     constexpr wchar_t kOriginPrefix[] = L"https://yua.local/";
     constexpr wchar_t kHostClass[] = L"YuaExtractWebHostWindow";
     constexpr int kLegacyOffsetX = -32000;
-
-    // ---------- UTF-8 / UTF-16 ----------
-
-    std::string ToUtf8(const std::wstring& text)
-    {
-        if (text.empty())
-        {
-            return std::string();
-        }
-        const int size = ::WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-                                               nullptr, 0, nullptr, nullptr);
-        if (size <= 0)
-        {
-            return std::string();
-        }
-        std::string out(static_cast<size_t>(size), '\0');
-        ::WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), &out[0], size, nullptr,
-                              nullptr);
-        return out;
-    }
-
-    std::wstring ToWide(const std::string& text)
-    {
-        if (text.empty())
-        {
-            return std::wstring();
-        }
-        const int size = ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
-        if (size <= 0)
-        {
-            return std::wstring();
-        }
-        std::wstring out(static_cast<size_t>(size), L'\0');
-        ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), &out[0], size);
-        return out;
-    }
-
-    void AppendUtf8CodePoint(std::string& out, unsigned int code)
-    {
-        if (code < 0x80u)
-        {
-            out.push_back(static_cast<char>(code));
-        }
-        else if (code < 0x800u)
-        {
-            out.push_back(static_cast<char>(0xC0u | (code >> 6)));
-            out.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
-        }
-        else if (code < 0x10000u)
-        {
-            out.push_back(static_cast<char>(0xE0u | (code >> 12)));
-            out.push_back(static_cast<char>(0x80u | ((code >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
-        }
-        else
-        {
-            out.push_back(static_cast<char>(0xF0u | (code >> 18)));
-            out.push_back(static_cast<char>(0x80u | ((code >> 12) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | ((code >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
-        }
-    }
-
-    // ---------- 极简 JSON（只覆盖本协议用得到的子集） ----------
-    //
-    // 不引第三方库：请求体是我们自己前端发出的扁平对象，事件体由本文件拼装，
-    // 语法范围固定（对象 / 数组 / 字符串 / 数字 / 布尔 / null）。
-
-    struct JsonValue
-    {
-        enum class Kind
-        {
-            Null,
-            Bool,
-            Number,
-            String,
-            Array,
-            Object
-        };
-
-        Kind kind = Kind::Null;
-        bool boolean = false;
-        double number = 0.0;
-        std::string text; // UTF-8
-        std::vector<JsonValue> items;
-        // 对象成员用两个等长数组而不是 vector<pair<string, JsonValue>>：
-        // JsonValue 在自身定义内部还是不完整类型，vector 允许，pair 不保证。
-        std::vector<std::string> keys;
-        std::vector<JsonValue> values;
-
-        const JsonValue* Member(const char* key) const
-        {
-            for (size_t index = 0; index < keys.size() && index < values.size(); ++index)
-            {
-                if (keys[index] == key)
-                {
-                    return &values[index];
-                }
-            }
-            return nullptr;
-        }
-
-        std::wstring MemberText(const char* key) const
-        {
-            const JsonValue* value = Member(key);
-            return value != nullptr && value->kind == Kind::String ? ToWide(value->text) : std::wstring();
-        }
-
-        bool HasMember(const char* key) const { return Member(key) != nullptr; }
-
-        bool MemberBool(const char* key, bool fallback) const
-        {
-            const JsonValue* value = Member(key);
-            return value != nullptr && value->kind == Kind::Bool ? value->boolean : fallback;
-        }
-
-        double MemberNumber(const char* key, double fallback) const
-        {
-            const JsonValue* value = Member(key);
-            return value != nullptr && value->kind == Kind::Number ? value->number : fallback;
-        }
-    };
-
-    struct JsonParser
-    {
-        const std::string& Text;
-        size_t Pos = 0;
-        int Depth = 0;
-
-        explicit JsonParser(const std::string& text) : Text(text) {}
-
-        void SkipSpace()
-        {
-            while (Pos < Text.size())
-            {
-                const char ch = Text[Pos];
-                if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
-                {
-                    ++Pos;
-                }
-                else
-                {
-                    break;
-                }
-            }
-        }
-
-        bool Literal(const char* word)
-        {
-            const size_t length = ::strlen(word);
-            if (Text.compare(Pos, length, word) != 0)
-            {
-                return false;
-            }
-            Pos += length;
-            return true;
-        }
-
-        bool ParseString(std::string& out)
-        {
-            if (Pos >= Text.size() || Text[Pos] != '"')
-            {
-                return false;
-            }
-            ++Pos;
-            out.clear();
-            while (Pos < Text.size())
-            {
-                const char ch = Text[Pos++];
-                if (ch == '"')
-                {
-                    return true;
-                }
-                if (ch != '\\')
-                {
-                    out.push_back(ch);
-                    continue;
-                }
-                if (Pos >= Text.size())
-                {
-                    return false;
-                }
-                const char escape = Text[Pos++];
-                switch (escape)
-                {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u':
-                    {
-                        if (Pos + 4 > Text.size())
-                        {
-                            return false;
-                        }
-                        unsigned int code = 0;
-                        for (int i = 0; i < 4; ++i)
-                        {
-                            const char digit = Text[Pos++];
-                            code <<= 4;
-                            if (digit >= '0' && digit <= '9')
-                            {
-                                code |= static_cast<unsigned int>(digit - '0');
-                            }
-                            else if (digit >= 'a' && digit <= 'f')
-                            {
-                                code |= static_cast<unsigned int>(digit - 'a' + 10);
-                            }
-                            else if (digit >= 'A' && digit <= 'F')
-                            {
-                                code |= static_cast<unsigned int>(digit - 'A' + 10);
-                            }
-                            else
-                            {
-                                return false;
-                            }
-                        }
-                        // 代理对：高代理后面紧跟 \uDC00-\uDFFF 才算一个码点。
-                        if (code >= 0xD800u && code <= 0xDBFFu && Pos + 6 <= Text.size() &&
-                            Text[Pos] == '\\' && Text[Pos + 1] == 'u')
-                        {
-                            Pos += 2;
-                            unsigned int low = 0;
-                            for (int i = 0; i < 4; ++i)
-                            {
-                                const char digit = Text[Pos++];
-                                low <<= 4;
-                                if (digit >= '0' && digit <= '9')
-                                {
-                                    low |= static_cast<unsigned int>(digit - '0');
-                                }
-                                else if (digit >= 'a' && digit <= 'f')
-                                {
-                                    low |= static_cast<unsigned int>(digit - 'a' + 10);
-                                }
-                                else if (digit >= 'A' && digit <= 'F')
-                                {
-                                    low |= static_cast<unsigned int>(digit - 'A' + 10);
-                                }
-                                else
-                                {
-                                    return false;
-                                }
-                            }
-                            if (low >= 0xDC00u && low <= 0xDFFFu)
-                            {
-                                code = 0x10000u + ((code - 0xD800u) << 10) + (low - 0xDC00u);
-                            }
-                        }
-                        AppendUtf8CodePoint(out, code);
-                        break;
-                    }
-                    default:
-                        return false;
-                }
-            }
-            return false;
-        }
-
-        bool ParseValue(JsonValue& out)
-        {
-            if (Depth > 24)
-            {
-                return false;
-            }
-            SkipSpace();
-            if (Pos >= Text.size())
-            {
-                return false;
-            }
-            const char ch = Text[Pos];
-            if (ch == '{')
-            {
-                ++Pos;
-                ++Depth;
-                out.kind = JsonValue::Kind::Object;
-                SkipSpace();
-                if (Pos < Text.size() && Text[Pos] == '}')
-                {
-                    ++Pos;
-                    --Depth;
-                    return true;
-                }
-                for (;;)
-                {
-                    SkipSpace();
-                    std::string key;
-                    if (!ParseString(key))
-                    {
-                        return false;
-                    }
-                    SkipSpace();
-                    if (Pos >= Text.size() || Text[Pos] != ':')
-                    {
-                        return false;
-                    }
-                    ++Pos;
-                    JsonValue value;
-                    if (!ParseValue(value))
-                    {
-                        return false;
-                    }
-                    out.keys.emplace_back(std::move(key));
-                    out.values.push_back(std::move(value));
-                    SkipSpace();
-                    if (Pos < Text.size() && Text[Pos] == ',')
-                    {
-                        ++Pos;
-                        continue;
-                    }
-                    if (Pos < Text.size() && Text[Pos] == '}')
-                    {
-                        ++Pos;
-                        --Depth;
-                        return true;
-                    }
-                    return false;
-                }
-            }
-            if (ch == '[')
-            {
-                ++Pos;
-                ++Depth;
-                out.kind = JsonValue::Kind::Array;
-                SkipSpace();
-                if (Pos < Text.size() && Text[Pos] == ']')
-                {
-                    ++Pos;
-                    --Depth;
-                    return true;
-                }
-                for (;;)
-                {
-                    JsonValue value;
-                    if (!ParseValue(value))
-                    {
-                        return false;
-                    }
-                    out.items.push_back(std::move(value));
-                    SkipSpace();
-                    if (Pos < Text.size() && Text[Pos] == ',')
-                    {
-                        ++Pos;
-                        continue;
-                    }
-                    if (Pos < Text.size() && Text[Pos] == ']')
-                    {
-                        ++Pos;
-                        --Depth;
-                        return true;
-                    }
-                    return false;
-                }
-            }
-            if (ch == '"')
-            {
-                out.kind = JsonValue::Kind::String;
-                return ParseString(out.text);
-            }
-            if (ch == 't')
-            {
-                out.kind = JsonValue::Kind::Bool;
-                out.boolean = true;
-                return Literal("true");
-            }
-            if (ch == 'f')
-            {
-                out.kind = JsonValue::Kind::Bool;
-                out.boolean = false;
-                return Literal("false");
-            }
-            if (ch == 'n')
-            {
-                out.kind = JsonValue::Kind::Null;
-                return Literal("null");
-            }
-            // 数字：协议里只用整数（step / threads / protocolVersion）。
-            const size_t start = Pos;
-            if (ch == '-')
-            {
-                ++Pos;
-            }
-            bool digits = false;
-            while (Pos < Text.size() && Text[Pos] >= '0' && Text[Pos] <= '9')
-            {
-                ++Pos;
-                digits = true;
-            }
-            if (Pos < Text.size() && Text[Pos] == '.')
-            {
-                ++Pos;
-                while (Pos < Text.size() && Text[Pos] >= '0' && Text[Pos] <= '9')
-                {
-                    ++Pos;
-                }
-            }
-            if (!digits)
-            {
-                Pos = start;
-                return false;
-            }
-            out.kind = JsonValue::Kind::Number;
-            out.number = ::strtod(Text.substr(start, Pos - start).c_str(), nullptr);
-            return true;
-        }
-    };
-
-    bool ParseJson(const std::string& text, JsonValue& out)
-    {
-        JsonParser parser(text);
-        if (!parser.ParseValue(out))
-        {
-            return false;
-        }
-        parser.SkipSpace();
-        return parser.Pos == text.size();
-    }
-
-    // ---------- JSON 输出 ----------
-
-    std::string JsonString(const std::wstring& value)
-    {
-        const std::string utf8 = ToUtf8(value);
-        std::string out;
-        out.reserve(utf8.size() + 2);
-        out.push_back('"');
-        for (char ch : utf8)
-        {
-            const unsigned char byte = static_cast<unsigned char>(ch);
-            switch (byte)
-            {
-                case '"': out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\n': out += "\\n"; break;
-                case '\r': out += "\\r"; break;
-                case '\t': out += "\\t"; break;
-                default:
-                    if (byte < 0x20u)
-                    {
-                        char buffer[8]{};
-                        ::sprintf_s(buffer, "\\u%04x", static_cast<unsigned int>(byte));
-                        out += buffer;
-                    }
-                    else
-                    {
-                        out.push_back(ch);
-                    }
-                    break;
-            }
-        }
-        out.push_back('"');
-        return out;
-    }
-
-    std::string JsonString(const wchar_t* value) { return JsonString(std::wstring(value ? value : L"")); }
-
-    std::string JsonNumber(long long value)
-    {
-        char buffer[32]{};
-        ::sprintf_s(buffer, "%lld", value);
-        return buffer;
-    }
-
-    std::string JsonBool(bool value) { return value ? std::string("true") : std::string("false"); }
-
-    std::string JsonDouble(double value)
-    {
-        char buffer[64]{};
-        ::sprintf_s(buffer, "%.4f", value);
-        // 去掉多余的尾零，避免 0.5000 这种前端格式化时看着别扭。
-        std::string text = buffer;
-        if (text.find('.') != std::string::npos)
-        {
-            while (!text.empty() && text.back() == '0')
-            {
-                text.pop_back();
-            }
-            if (!text.empty() && text.back() == '.')
-            {
-                text.pop_back();
-            }
-        }
-        return text.empty() ? std::string("0") : text;
-    }
-
-    std::string JsonObject(const std::vector<std::pair<std::string, std::string>>& members)
-    {
-        std::string out = "{";
-        bool first = true;
-        for (const auto& member : members)
-        {
-            if (!first)
-            {
-                out += ",";
-            }
-            first = false;
-            out += JsonString(ToWide(member.first));
-            out += ":";
-            out += member.second;
-        }
-        out += "}";
-        return out;
-    }
-
-    std::string JsonArray(const std::vector<std::string>& items)
-    {
-        std::string out = "[";
-        for (size_t index = 0; index < items.size(); ++index)
-        {
-            if (index != 0)
-            {
-                out += ",";
-            }
-            out += items[index];
-        }
-        out += "]";
-        return out;
-    }
 
     long long NowMilliseconds()
     {
@@ -556,6 +34,31 @@ namespace Bridge
     }
 
     // ---------- 状态 ----------
+
+    struct OnlineWork
+    {
+        enum class Kind
+        {
+            Index,
+            Download
+        };
+
+        Kind kind = Kind::Index;
+        std::wstring base;
+        std::wstring usedSource;
+        bool force = false;
+        ExtensionSet::LibraryEntry entry;
+        bool ok = false;
+        std::wstring error;
+        std::wstring detail;
+        std::vector<ExtensionSet::LibraryEntry> entries;
+        DesktopJob lifecycle;
+
+        const wchar_t* JobName() const
+        {
+            return kind == Kind::Download ? L"online-download" : L"online-index";
+        }
+    };
 
     struct State
     {
@@ -579,9 +82,7 @@ namespace Bridge
         // 最近一次**成功**拉取的远端索引（仅 UI 线程读写，不加新锁；失败不清空旧值）。
         // 覆盖保护必须使用下载/安装时刻的本地库，不能缓存拉索引时的状态。
         std::vector<ExtensionSet::LibraryEntry> remoteEntries;
-        volatile LONG onlineCancel = 0;
-        volatile LONG onlineActive = 0;
-        bool onlineIsDownload = false;
+        std::unique_ptr<OnlineWork> online;
         bool pushPosted = false;
         bool closeConfirmed = false;
     };
@@ -599,7 +100,16 @@ namespace Bridge
 
     bool OnlineWorkActive()
     {
-        return ::InterlockedCompareExchange(&S().onlineActive, 0, 0) != 0;
+        return S().online != nullptr;
+    }
+
+    bool TryStopOnlineWork(DWORD timeout)
+    {
+        auto& work = S().online;
+        if (!work) return true;
+        if (!work->lifecycle.TryStop(timeout)) return false;
+        work.reset();
+        return true;
     }
 
     HWND HostWindow()
@@ -759,27 +269,27 @@ namespace Bridge
 
     std::string WorkspaceJson(const UiContext& context)
     {
-        const bool reportExists = !context.Paths.RestoreReport.empty() &&
-                                  ::GetFileAttributesW(context.Paths.RestoreReport.c_str()) !=
+        const bool reportExists = !context.Workspace.Paths.RestoreReport.empty() &&
+                                  ::GetFileAttributesW(context.Workspace.Paths.RestoreReport.c_str()) !=
                                       INVALID_FILE_ATTRIBUTES;
         const wchar_t* attribution = L"none";
-        if (context.LastLoadVerdict == LoadVerdict::Verified)
+        if (context.Workspace.LastLoadVerdict == LoadVerdict::Verified)
         {
             attribution = L"passed";
         }
-        else if (context.LastLoadVerdict == LoadVerdict::Unverified)
+        else if (context.Workspace.LastLoadVerdict == LoadVerdict::Unverified)
         {
             attribution = L"forced";
         }
-        else if (context.LastLoadVerdict == LoadVerdict::Rejected)
+        else if (context.Workspace.LastLoadVerdict == LoadVerdict::Rejected)
         {
             attribution = L"rejected";
         }
 
-        const std::wstring title = context.Paths.GameExe.empty()
+        const std::wstring title = context.Workspace.Paths.GameExe.empty()
                                        ? std::wstring()
                                        : [&context]() {
-                                             std::wstring name = FileLabel(context.Paths.GameExe);
+                                             std::wstring name = FileLabel(context.Workspace.Paths.GameExe);
                                              if (name.size() > 4u &&
                                                  _wcsicmp(name.c_str() + name.size() - 4u, L".exe") == 0)
                                              {
@@ -791,32 +301,32 @@ namespace Bridge
         // 还原率只有还原窗口自己知道（它写 RestoreReport.txt）。报告存在且统计三行
         // 解析得出来时取真实数字；不存在或解析失败如实报 null/0，前端显示"尚未开始"，
         // 不编造百分比。
-        const RestoreStats restore = LoadRestoreStats(context.Paths.RestoreReport, true);
+        const RestoreStats restore = LoadRestoreStats(context.Workspace.Paths.RestoreReport, true);
 
         const std::string snapshot = JsonObject({
             { "type", JsonString(L"workspace") },
             { "workspace",
               JsonObject({
-                  { "exe", context.Paths.GameExe.empty() ? "null" : JsonString(context.Paths.GameExe) },
+                  { "exe", context.Workspace.Paths.GameExe.empty() ? "null" : JsonString(context.Workspace.Paths.GameExe) },
                   { "title", title.empty() ? "null" : JsonString(title) },
                   { "publisher",
                     context.SelectedPublisher.empty() ? "null" : JsonString(context.SelectedPublisher) },
-                  { "workspace", context.Paths.GameDir.empty() ? "null" : JsonString(context.Paths.GameDir) },
-                  { "extractDir", context.Paths.ExtractDir.empty() ? "null" : JsonString(context.Paths.ExtractDir) },
-                  { "hashDir", context.Paths.HashDir.empty() ? "null" : JsonString(context.Paths.HashDir) },
-                  { "restoreDir", context.Paths.RestoreDir.empty() ? "null" : JsonString(context.Paths.RestoreDir) },
+                  { "workspace", context.Workspace.Paths.GameDir.empty() ? "null" : JsonString(context.Workspace.Paths.GameDir) },
+                  { "extractDir", context.Workspace.Paths.ExtractDir.empty() ? "null" : JsonString(context.Workspace.Paths.ExtractDir) },
+                  { "hashDir", context.Workspace.Paths.HashDir.empty() ? "null" : JsonString(context.Workspace.Paths.HashDir) },
+                  { "restoreDir", context.Workspace.Paths.RestoreDir.empty() ? "null" : JsonString(context.Workspace.Paths.RestoreDir) },
                   { "reportPath",
-                    context.Paths.RestoreReport.empty() ? "null" : JsonString(context.Paths.RestoreReport) },
-                  { "staticHashDir", context.StaticHashDir.empty() ? "null" : JsonString(context.StaticHashDir) },
-                  { "extractReady", JsonBool(context.ExtractProbe.exists) },
+                    context.Workspace.Paths.RestoreReport.empty() ? "null" : JsonString(context.Workspace.Paths.RestoreReport) },
+                  { "staticHashDir", context.Workspace.StaticHashDir.empty() ? "null" : JsonString(context.Workspace.StaticHashDir) },
+                  { "extractReady", JsonBool(context.Workspace.ExtractProbe.exists) },
                   { "hashReady",
-                    JsonBool(context.HashProbe.exists &&
-                             (context.Mapping.directoryEntries > 0 || context.Mapping.fileNameEntries > 0)) },
-                  { "hashDirEntries", JsonNumber(static_cast<long long>(context.HashProbe.topLevelEntries)) },
+                    JsonBool(context.Workspace.HashProbe.exists &&
+                             (context.Workspace.Mapping.directoryEntries > 0 || context.Workspace.Mapping.fileNameEntries > 0)) },
+                  { "hashDirEntries", JsonNumber(static_cast<long long>(context.Workspace.HashProbe.topLevelEntries)) },
                   { "hashFileEntries",
-                    JsonNumber(static_cast<long long>(context.Mapping.directoryEntries +
-                                                      context.Mapping.fileNameEntries)) },
-                  { "restoreReady", JsonBool(context.RestoreProbe.exists) },
+                    JsonNumber(static_cast<long long>(context.Workspace.Mapping.directoryEntries +
+                                                      context.Workspace.Mapping.fileNameEntries)) },
+                  { "restoreReady", JsonBool(context.Workspace.RestoreProbe.exists) },
                   { "staticReady", JsonBool(StaticHashReady(context)) },
                   { "attribution", JsonString(attribution) },
                   { "restoreRate",
@@ -914,14 +424,6 @@ namespace Bridge
         });
     }
 
-    std::string UiSyncJson(const std::vector<std::pair<std::string, std::string>>& patch)
-    {
-        return JsonObject({
-            { "type", JsonString(L"uiSync") },
-            { "patch", JsonObject(patch) },
-        });
-    }
-
     std::string TabIdText(int tabId)
     {
         switch (tabId)
@@ -1008,25 +510,25 @@ namespace Bridge
         if (what.empty() || what == L"meta")
         {
             const std::wstring defaultTitle =
-                context.Meta.title.empty() ? ExeStem(context.ExePath) : context.Meta.title;
+                context.Workspace.Meta.title.empty() ? ExeStem(context.Workspace.Paths.GameExe) : context.Workspace.Meta.title;
             const std::wstring defaultDate =
-                context.Meta.date.empty() ? TodayText() : context.Meta.date;
+                context.Workspace.Meta.date.empty() ? TodayText() : context.Workspace.Meta.date;
             patch.emplace_back("draftMeta",
                                JsonObject({
-                                   { "publisher", JsonString(context.Meta.publisher) },
+                                   { "publisher", JsonString(context.Workspace.Meta.publisher) },
                                    { "title", JsonString(defaultTitle) },
-                                   { "contributor", JsonString(context.Meta.contributor) },
-                                   { "version", JsonString(context.Meta.version) },
+                                   { "contributor", JsonString(context.Workspace.Meta.contributor) },
+                                   { "version", JsonString(context.Workspace.Meta.version) },
                                    { "date", JsonString(defaultDate) },
-                                   { "comment", JsonString(context.Meta.comment) },
+                                   { "comment", JsonString(context.Workspace.Meta.comment) },
                                }));
         }
         if (what.empty())
         {
-            patch.emplace_back("lastAction", JsonString(context.MakeNote));
-            patch.emplace_back("dryRunNote", JsonString(context.LastTestNote));
-            patch.emplace_back("sourceOverride", JsonString(context.SourceOverride));
-            patch.emplace_back("testOverride", JsonString(context.TestSourceOverride));
+            patch.emplace_back("lastAction", JsonString(context.Workspace.MakeNote));
+            patch.emplace_back("dryRunNote", JsonString(context.Workspace.LastTestNote));
+            patch.emplace_back("sourceOverride", JsonString(context.Workspace.SourceOverride));
+            patch.emplace_back("testOverride", JsonString(context.Workspace.TestSourceOverride));
         }
         if (patch.empty())
         {
@@ -1052,41 +554,38 @@ namespace Bridge
         return JsonObject(members);
     }
 
+    void NotifyActiveJob(const wchar_t* name, const DesktopJob& job)
+    {
+        const auto progress = job.Snapshot();
+        if (job.Cancelled())
+        {
+            Emit(JobJson(name, L"cancelling", progress.Percent / 100.0, L"正在取消……", {}));
+            return;
+        }
+        Emit(JobJson(name, L"running", progress.Percent / 100.0, progress.Stage, {}));
+    }
+
     void NotifyJob(UiContext& context)
     {
-        if (!UsingWebView())
+        if (!UsingWebView()) return;
+        const SetJob& job = context.Job;
+        if (job.Lifecycle.Active())
         {
-            return;
+            NotifyActiveJob(JobKindText(job.Kind), job.Lifecycle);
         }
-        if (context.JobActive)
+        else if (const auto& work = S().online)
         {
-            unsigned int percent = 0u;
-            std::wstring stage;
-            if (context.Job.LockReady)
-            {
-                ::EnterCriticalSection(&context.Job.Lock);
-            }
-            percent = static_cast<unsigned int>(context.Job.Percent);
-            stage = context.Job.Stage;
-            if (context.Job.LockReady)
-            {
-                ::LeaveCriticalSection(&context.Job.Lock);
-            }
-            Emit(JobJson(JobKindText(context.Job.Kind), L"running", percent / 100.0, stage, std::wstring()));
-            return;
+            NotifyActiveJob(work->JobName(), work->lifecycle);
         }
-        if (context.Job.Thread != nullptr)
+        else if (job.Kind == JobKind::None)
         {
-            return; // 还在收尾，等 OnJobDone 的最终快照。
+            Emit(JobJson(L"idle", L"idle", 0.0, L"（空闲）", {}));
         }
-        if (context.Job.Kind == JobKind::None)
+        else
         {
-            Emit(JobJson(L"idle", L"idle", 0.0, L"（空闲）", std::wstring()));
-            return;
+            const double progress = job.Ok ? 1.0 : job.Lifecycle.Snapshot().Percent / 100.0;
+            Emit(JobJson(JobKindText(job.Kind), job.Ok ? L"success" : L"error", progress, job.Stage, job.Error));
         }
-        const wchar_t* status = context.Job.Ok ? L"success" : (context.Job.Error.empty() ? L"idle" : L"error");
-        Emit(JobJson(JobKindText(context.Job.Kind), status,
-                     static_cast<double>(context.Job.Percent) / 100.0, context.Job.Stage, context.Job.Error));
     }
 
     void NotifyRestore(UiContext& context, unsigned int state, unsigned int percent)
@@ -1096,7 +595,7 @@ namespace Bridge
             return;
         }
         Restore::RunSnapshot snap;
-        Restore::QueryRestoreSnapshot(context.RestoreWindow, context.Paths.ExtractDir, snap);
+        Restore::QueryRestoreSnapshot(context.RestoreWindow, context.Workspace.Paths.ExtractDir, snap);
 
         const wchar_t* status = L"running";
         std::wstring text = L"正在还原资源名……";
@@ -1125,7 +624,7 @@ namespace Bridge
 
         const RestoreStats restore =
             (state == Restore::kStateCompleted || state == Restore::kStateFailed)
-                ? LoadRestoreStats(context.Paths.RestoreReport, false)
+                ? LoadRestoreStats(context.Workspace.Paths.RestoreReport, false)
                 : RestoreStats();
         std::vector<std::string> taskItems;
         taskItems.reserve(snap.tasks.size());
@@ -1332,57 +831,8 @@ namespace Bridge
         }
     }
 
-    // ---------- 请求类型白名单 ----------
-
-    bool IsKnownRequest(const std::wstring& type)
-    {
-        static const wchar_t* kTypes[] = {
-            L"ready",           L"browseExe",      L"setTarget",      L"setMode",
-            L"selectExtension", L"runStep",        L"checkStatus",    L"openWorkspace",
-            L"openRestoreDir",  L"openRestoreReport", L"cleanDirs",    L"cancelJob",
-            L"generateSet",     L"saveMeta",       L"dryRunSet",      L"installSet",
-            L"openDraftDir",    L"openLibraryRoot", L"openSelectedSet", L"pickSourceDir",
-            L"pickTestDir",     L"refreshLibrary", L"selfCheck",      L"readNotes",
-            L"fetchIndex",      L"downloadRemote", L"saveDownloadSources", L"resetDownloadSources",
-            L"startRestore",    L"stopRestore",
-            L"startCollectDemo", L"stopGame",      L"clearCollectFiles", L"openCollectDir",
-            L"enqueueXp3",      L"startBatch",     L"stopBatch",      L"openLegacy",
-            L"failDemo",        L"windowControl",  L"confirmReply",
-        };
-        for (const wchar_t* known : kTypes)
-        {
-            if (type == known)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
 
     // ---------- 在线更新（后台线程） ----------
-
-    struct OnlineWork
-    {
-        enum class Kind
-        {
-            Index,
-            Download
-        };
-
-        Kind kind = Kind::Index;
-        HWND notify = nullptr;
-        std::wstring base;
-        std::wstring endpoint;
-        std::wstring usedSource;
-        bool force = false;
-        bool cancelled = false;
-        ExtensionSet::LibraryEntry entry;
-        bool ok = false;
-        std::wstring error;
-        std::wstring detail;
-        std::vector<ExtensionSet::LibraryEntry> entries;
-        unsigned int httpStatus = 0;
-    };
 
     std::wstring RemoteStatusText(Online::EntryState state)
     {
@@ -1472,36 +922,18 @@ namespace Bridge
         Emit(BuildRemoteIndexJson(S().remoteEntries, context.Catalog, base));
     }
 
-    DWORD WINAPI OnlineThreadProc(LPVOID parameter)
+    void RunOnlineWork(OnlineWork* work)
     {
-        OnlineWork* work = static_cast<OnlineWork*>(parameter);
-        const auto cancellationRequested = []() -> bool
-        {
-            return ::InterlockedCompareExchange(&S().onlineCancel, 0, 0) != 0 || !S().attached;
-        };
-        const bool isDownload = work->kind == OnlineWork::Kind::Download;
+        const auto cancellationRequested = [work] { return work->lifecycle.Cancelled(); };
         Online::Request req;
         req.cancel = cancellationRequested;
-        req.progress = [isDownload, &cancellationRequested](int percent, const std::wstring& stage)
+        req.progress = [work](int percent, const std::wstring& stage)
         {
-            if (cancellationRequested())
-            {
-                return;
-            }
-            if (isDownload)
-            {
-                double p = 0.05 + (static_cast<double>(percent) / 100.0) * 0.75;
-                if (p < 0.05) p = 0.05;
-                if (p > 0.80) p = 0.80;
-                Emit(JobJson(L"online-download", L"running", p, stage, std::wstring()));
-            }
-            else
-            {
-                double p = static_cast<double>(percent) / 100.0;
-                if (p < 0.05) p = 0.05;
-                if (p > 0.95) p = 0.95;
-                Emit(JobJson(L"online-index", L"running", p, stage, std::wstring()));
-            }
+            if (work->lifecycle.Cancelled()) return;
+            const int bounded = (std::max)(0, (std::min)(percent, 100));
+            const int value = work->kind == OnlineWork::Kind::Download
+                ? 5 + bounded * 75 / 100 : (std::max)(5, (std::min)(bounded, 95));
+            work->lifecycle.Report(static_cast<unsigned int>(value), stage);
         };
         if (work->kind == OnlineWork::Kind::Index)
         {
@@ -1511,7 +943,6 @@ namespace Bridge
             work->ok = Online::FetchIndex(work->base, entries, info, error, req);
             work->error = error;
             work->usedSource = info.usedSource;
-            work->httpStatus = static_cast<unsigned int>(info.httpStatus);
             work->entries = std::move(entries);
         }
         else
@@ -1540,19 +971,17 @@ namespace Bridge
             {
                 work->ok = false;
                 work->error = error;
-                work->cancelled = cancellationRequested();
             }
             else if (cancellationRequested())
             {
                 stagingCleanup.directory = download.stagingDirectory;
                 work->ok = false;
-                work->cancelled = true;
                 work->error = L"在线更新已取消，未校验或安装下载内容。";
             }
             else
             {
                 stagingCleanup.directory = download.stagingDirectory;
-                Emit(JobJson(L"online-download", L"running", 0.85, L"正在校验档案……", std::wstring()));
+                work->lifecycle.Report(85, L"正在校验档案……");
                 std::wstring detail;
                 if (!Online::VerifyArchiveBytes(download.blob, work->entry, detail, error))
                 {
@@ -1562,12 +991,11 @@ namespace Bridge
                 else if (cancellationRequested())
                 {
                     work->ok = false;
-                    work->cancelled = true;
                     work->error = L"在线更新已取消，未安装已校验的下载内容。";
                 }
                 else
                 {
-                    Emit(JobJson(L"online-download", L"running", 0.92, L"正在写入本地扩展集库……", std::wstring()));
+                    work->lifecycle.Report(92, L"正在写入本地扩展集库……");
                     std::wstring installError;
                     const std::wstring source = !work->entry.remoteUrl.empty()
                         ? work->entry.remoteUrl
@@ -1584,57 +1012,57 @@ namespace Bridge
                     if (!work->ok)
                     {
                         work->error = installError;
-                        work->cancelled = cancellationRequested();
                     }
                     work->detail = detail;
                 }
             }
         }
-        ::InterlockedExchange(&S().onlineActive, 0);
-        if (work->notify != nullptr && ::IsWindow(work->notify) && S().attached)
+    }
+
+    DWORD WINAPI OnlineThreadProc(LPVOID parameter)
+    {
+        auto* work = static_cast<OnlineWork*>(parameter);
+        try
         {
-            // PostMessage 失败（FALSE）时消息永远不会到达 UI 线程，没人收尾，就地 delete 防泄漏；
-            // 成功（TRUE）则由 UI 线程处理消息后 delete。
-            if (::PostMessageW(work->notify, kWorkMessage, 0, reinterpret_cast<LPARAM>(work)) == FALSE)
-            {
-                delete work;
-            }
+            RunOnlineWork(work);
         }
-        else
+        catch (const std::exception& exception)
         {
-            delete work;
+            work->ok = false;
+            work->error = L"联网任务抛出异常：" + ExceptionText(exception.what());
+        }
+        catch (...)
+        {
+            work->ok = false;
+            work->error = L"联网任务抛出未知异常。";
         }
         return 0;
     }
 
-    bool StartOnlineWork(OnlineWork* work, const wchar_t* jobKind, const wchar_t* startText)
+    void StartOnlineWork(UiContext& context, std::unique_ptr<OnlineWork> work, const wchar_t* startText)
     {
-        if (::InterlockedCompareExchange(&S().onlineActive, 1, 0) != 0)
+        if (RejectIfTargetChangeBusy(context, L"启动在线更新")) return;
+        if (!work->lifecycle.Start(context.Window, OnlineThreadProc, work.get(), startText, 5))
         {
-            delete work;
-            NotifyToast(L"info", L"在线更新", L"已有在线更新任务正在进行，请稍候。");
-            return false;
-        }
-        S().onlineIsDownload = (work->kind == OnlineWork::Kind::Download);
-        ::InterlockedExchange(&S().onlineCancel, 0);
-        Emit(JobJson(jobKind, L"running", 0.05, startText, std::wstring()));
-        HANDLE thread = ::CreateThread(nullptr, 0u, OnlineThreadProc, work, 0u, nullptr);
-        if (thread == nullptr)
-        {
-            ::InterlockedExchange(&S().onlineActive, 0);
-            delete work;
-            Emit(JobJson(jobKind, L"error", 0.0, L"启动网络线程失败。", L"启动网络线程失败。"));
+            Emit(JobJson(work->JobName(), L"error", 0.0, L"启动网络线程失败。", L"启动网络线程失败。"));
             NotifyToast(L"error", L"在线更新", L"启动网络线程失败。");
-            return false;
+            return;
         }
-        ::SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
-        ::CloseHandle(thread); // 线程自己跑完就退，句柄不需要 join（结果靠消息回来）。
-        return true;
+        S().online = std::move(work);
+        SetJobInteractionLocked(context, true);
+        NotifyJob(context);
     }
 
-    void HandleOnlineWork(UiContext& context, OnlineWork* work)
+    void HandleOnlineWork(UiContext& context, std::unique_ptr<OnlineWork> work)
     {
         const bool index = work->kind == OnlineWork::Kind::Index;
+        // 下载已经成功提交时保留真实结果；取消索引或未提交的下载时保留旧列表。
+        if (work->lifecycle.Cancelled() && (index || !work->ok))
+        {
+            Emit(JobJson(L"idle", L"idle", 0.0, L"在线更新已取消", {}));
+            NotifyToast(L"info", L"已取消", L"在线更新已取消。");
+            return;
+        }
         if (!work->ok)
         {
             Emit(JobJson(index ? L"online-index" : L"online-download", L"error", 0.0,
@@ -1649,10 +1077,7 @@ namespace Bridge
                     { "error", JsonString(work->error) },
                 }));
             }
-            NotifyToast(work->cancelled ? L"info" : L"error",
-                        work->cancelled ? L"已取消" : (index ? L"索引拉取失败" : L"下载失败"),
-                        work->error.c_str());
-            delete work;
+            NotifyToast(L"error", index ? L"索引拉取失败" : L"下载失败", work->error.c_str());
             return;
         }
 
@@ -1683,7 +1108,27 @@ namespace Bridge
             Emit(JobJson(L"online-download", L"success", 1.0, L"下载完成", std::wstring()));
             NotifyToast(L"info", L"已安装到扩展集库", work->detail.c_str());
         }
-        delete work;
+    }
+
+    bool PollOnlineWork(UiContext& context, UINT_PTR timer)
+    {
+        auto& work = S().online;
+        if (!work || !work->lifecycle.Matches(timer)) return false;
+        if (context.Closing || context.ClosePending) return true;
+        if (work->lifecycle.TryFinish(timer))
+        {
+            HandleOnlineWork(context, std::move(work));
+            SetJobInteractionLocked(context, TargetChangeBusy(context));
+        }
+        else
+        {
+            DesktopProgress progress;
+            if (work->lifecycle.TakeProgress(progress))
+            {
+                Emit(JobJson(work->JobName(), L"running", progress.Percent / 100.0, progress.Stage, {}));
+            }
+        }
+        return true;
     }
 
     // ---------- 请求分发（UI 线程） ----------
@@ -1715,10 +1160,10 @@ namespace Bridge
             { "running", JsonBool(running) },
             { "uptime", JsonNumber(0) },
             { "pid", JsonNumber(0) },
-            { "dirHit", JsonNumber(static_cast<long long>(context.Mapping.directoryEntries)) },
-            { "dirTotal", JsonNumber(static_cast<long long>(context.ExtractProbe.topLevelEntries)) },
-            { "fileHit", JsonNumber(static_cast<long long>(context.Mapping.fileNameEntries)) },
-            { "fileTotal", JsonNumber(static_cast<long long>(context.ExtractProbe.files)) },
+            { "dirHit", JsonNumber(static_cast<long long>(context.Workspace.Mapping.directoryEntries)) },
+            { "dirTotal", JsonNumber(static_cast<long long>(context.Workspace.ExtractProbe.topLevelEntries)) },
+            { "fileHit", JsonNumber(static_cast<long long>(context.Workspace.Mapping.fileNameEntries)) },
+            { "fileTotal", JsonNumber(static_cast<long long>(context.Workspace.ExtractProbe.files)) },
             { "lines", JsonObject({ { "dir", "[]" }, { "file", "[]" } }) },
         });
     }
@@ -1764,18 +1209,18 @@ namespace Bridge
                 {
                     const bool staticHash = (context.Mode == ActiveMode::SetExtract);
                     const std::wstring& hashDirectory =
-                        staticHash ? context.StaticHashDir : context.Paths.HashDir;
+                        staticHash ? context.Workspace.StaticHashDir : context.Workspace.Paths.HashDir;
                     const std::wstring exe = RequireTarget(context);
                     if (exe.empty())
                     {
                         break;
                     }
-                    if (!context.ExtractProbe.exists)
+                    if (!context.Workspace.ExtractProbe.exists)
                     {
                         NotifyToast(L"warn", L"尚未解包 XP3",
                                     ((staticHash ? L"请先执行步骤2（提取动态 XP3 资源）："
                                                  : L"请先执行步骤1（提取动态 XP3 资源）：") +
-                                     context.Paths.ExtractDir)
+                                     context.Workspace.Paths.ExtractDir)
                                         .c_str());
                         break;
                     }
@@ -1838,6 +1283,9 @@ namespace Bridge
             NotifyWorkspace(context);
             NotifyLibrary(context);
             NotifyUi(context, nullptr);
+            if (context.Job.Lifecycle.Active() || OnlineWorkActive()) NotifyJob(context);
+            else if (context.RestoreWindow && Restore::IsRestoreRunning(context.RestoreWindow))
+                NotifyRestore(context, Restore::kStateRunning, 0);
             Host::LogLine(Log::Level::Info, L"[YuaExtract] WebView2 壳已就绪");
             return;
         }
@@ -1851,7 +1299,7 @@ namespace Bridge
         if (type == L"browseExe")
         {
             OnBrowseExe(context);
-            NotifyPicked(L"exe", context.ExePath);
+            NotifyPicked(L"exe", context.Workspace.Paths.GameExe);
             NotifyWorkspace(context);
             return;
         }
@@ -1867,7 +1315,6 @@ namespace Bridge
             if (path.empty())
             {
                 ApplyTarget(context, std::wstring());
-                NotifyUi(context, L"meta");
                 return;
             }
             const DWORD attr = ::GetFileAttributesW(path.c_str());
@@ -1910,7 +1357,6 @@ namespace Bridge
                 return;
             }
             ApplyTarget(context, path);
-            NotifyUi(context, L"meta");
             Host::LogLine(Log::Level::Info, L"[YuaExtract] 目标游戏：" + path);
             return;
         }
@@ -1942,7 +1388,6 @@ namespace Bridge
             const std::wstring title = document.MemberText("title");
             context.SelectedPublisher = publisher;
             context.SelectedTitle = title;
-            RefreshSetPaths(context);
             RefreshLibrary(context);
             context.RenderedOverview.clear();
             UpdateOverview(context);
@@ -1972,14 +1417,12 @@ namespace Bridge
         }
         if (type == L"cancelJob")
         {
-            if (context.JobActive)
+            if (context.Job.Lifecycle.Active())
             {
-                ::InterlockedExchange(&context.Job.Cancel, 1);
+                context.Job.Lifecycle.Cancel();
                 SetTaskText(context, L"正在取消……（内核按条检查取消标志）");
                 Host::LogLine(Log::Level::Warn, L"[YuaExtract] 已请求取消后台任务");
-                Emit(JobJson(JobKindText(context.Job.Kind), L"cancelling",
-                             static_cast<double>(context.Job.Percent) / 100.0, context.Job.Stage,
-                             std::wstring()));
+                NotifyJob(context);
             }
             if (context.RestoreWindow != nullptr && ::IsWindow(context.RestoreWindow) &&
                 Restore::IsRestoreRunning(context.RestoreWindow))
@@ -1988,12 +1431,11 @@ namespace Bridge
                 Host::LogLine(Log::Level::Warn, L"[YuaExtract] 已请求停止还原任务");
                 Emit(JobJson(L"restore", L"cancelling", 0.0, L"正在停止还原……", std::wstring()));
             }
-            if (::InterlockedCompareExchange(&S().onlineActive, 0, 0) != 0)
+            if (OnlineWorkActive())
             {
-                ::InterlockedExchange(&S().onlineCancel, 1);
+                S().online->lifecycle.Cancel();
                 Host::LogLine(Log::Level::Warn, L"[YuaExtract] 已请求取消在线更新任务");
-                Emit(JobJson(S().onlineIsDownload ? L"online-download" : L"online-index", L"cancelling", 0.0,
-                             L"正在取消在线更新……", std::wstring()));
+                NotifyJob(context);
             }
             return;
         }
@@ -2007,31 +1449,30 @@ namespace Bridge
         }
         if (type == L"saveMeta")
         {
-            const JsonValue* meta = document.Member("meta");
-            if (meta == nullptr || meta->kind != JsonValue::Kind::Object)
-            {
-                NotifyToast(L"error", L"信息无效", L"saveMeta 需要 meta 对象。");
-                return;
-            }
-            auto clip = [](std::wstring s, size_t maxLen) -> std::wstring {
-                s = TrimWhitespace(s);
-                if (s.size() > maxLen) s.resize(maxLen);
-                return s;
+            const auto& meta = *document.Member("meta");
+            auto update = [&](const char* key, std::wstring& value, size_t maxLength) {
+                if (!meta.HasMember(key)) return;
+                value = TrimWhitespace(meta.MemberText(key));
+                if (value.size() > maxLength)
+                {
+                    value.resize(maxLength);
+                    if (value.back() >= 0xD800 && value.back() <= 0xDBFF) value.pop_back();
+                }
             };
-            context.Meta.publisher = clip(meta->MemberText("publisher"), 128u);
-            context.Meta.title = clip(meta->MemberText("title"), 128u);
-            if (context.Meta.title.empty() && !context.ExePath.empty())
+            update("publisher", context.Workspace.Meta.publisher, 128u);
+            update("title", context.Workspace.Meta.title, 128u);
+            if (context.Workspace.Meta.title.empty() && !context.Workspace.Paths.GameExe.empty())
             {
-                context.Meta.title = ExeStem(context.ExePath);
+                context.Workspace.Meta.title = ExeStem(context.Workspace.Paths.GameExe);
             }
-            context.Meta.contributor = clip(meta->MemberText("contributor"), 128u);
-            context.Meta.version = clip(meta->MemberText("version"), 64u);
-            context.Meta.date = clip(meta->MemberText("date"), 64u);
-            if (context.Meta.date.empty())
+            update("contributor", context.Workspace.Meta.contributor, 128u);
+            update("version", context.Workspace.Meta.version, 64u);
+            update("date", context.Workspace.Meta.date, 64u);
+            if (context.Workspace.Meta.date.empty())
             {
-                context.Meta.date = TodayText();
+                context.Workspace.Meta.date = TodayText();
             }
-            context.Meta.comment = clip(meta->MemberText("comment"), 2048u);
+            update("comment", context.Workspace.Meta.comment, 2048u);
             context.SetPageNote = L"已更新扩展集信息（生成时才会写进档案）。";
             context.RenderedOverview.clear();
             UpdateOverview(context);
@@ -2048,28 +1489,28 @@ namespace Bridge
         {
             if (document.MemberBool("clear", false))
             {
-                context.SourceOverride.clear();
+                context.Workspace.SourceOverride.clear();
                 context.RenderedOverview.clear();
                 UpdateOverview(context);
                 NotifyPicked(L"source", std::wstring());
                 return;
             }
             OnSetPickSource(context);
-            NotifyPicked(L"source", context.SourceOverride);
+            NotifyPicked(L"source", context.Workspace.SourceOverride);
             return;
         }
         if (type == L"pickTestDir")
         {
             if (document.MemberBool("clear", false))
             {
-                context.TestSourceOverride.clear();
+                context.Workspace.TestSourceOverride.clear();
                 context.RenderedOverview.clear();
                 UpdateOverview(context);
                 NotifyPicked(L"test", std::wstring());
                 return;
             }
             OnSetPickTest(context);
-            NotifyPicked(L"test", context.TestSourceOverride);
+            NotifyPicked(L"test", context.Workspace.TestSourceOverride);
             return;
         }
         if (type == L"refreshLibrary")
@@ -2095,13 +1536,13 @@ namespace Bridge
             }
             return;
         }
+        if ((type == L"fetchIndex" || type == L"downloadRemote") &&
+            RejectIfTargetChangeBusy(context, L"启动在线更新")) return;
         if (type == L"fetchIndex")
         {
-            OnlineWork* work = new OnlineWork();
+            auto work = std::make_unique<OnlineWork>();
             work->kind = OnlineWork::Kind::Index;
-            work->notify = context.Window;
             const std::wstring endpoint = document.MemberText("endpoint");
-            work->endpoint = endpoint;
             if (!endpoint.empty())
             {
                 const std::wstring currentBase = Online::ResolveRepositoryBase();
@@ -2111,7 +1552,6 @@ namespace Bridge
                     std::wstring error;
                     if (!Online::SetRepositoryBase(endpoint, error))
                     {
-                        delete work;
                         Emit(JobJson(L"online-index", L"error", 0.0, L"索引拉取失败", error));
                         Emit(JsonObject({
                             { "type", JsonString(L"remoteIndex") },
@@ -2125,7 +1565,7 @@ namespace Bridge
                 }
             }
             work->base = Online::ResolveRepositoryBase();
-            StartOnlineWork(work, L"online-index", L"正在拉取远端索引……");
+            StartOnlineWork(context, std::move(work), L"正在拉取远端索引……");
             return;
         }
         if (type == L"downloadRemote")
@@ -2183,13 +1623,12 @@ namespace Bridge
                 NotifyToast(L"warn", L"本地更全，默认不覆盖", Online::DescribeState(remoteState));
                 return;
             }
-            OnlineWork* work = new OnlineWork();
+            auto work = std::make_unique<OnlineWork>();
             work->kind = OnlineWork::Kind::Download;
-            work->notify = context.Window;
             work->entry = entry;
             work->force = document.MemberBool("force", false);
             work->base = Online::ResolveRepositoryBase();
-            StartOnlineWork(work, L"online-download", L"正在下载并校验……");
+            StartOnlineWork(context, std::move(work), L"正在下载并校验……");
             return;
         }
         if (type == L"saveDownloadSources")
@@ -2249,20 +1688,21 @@ namespace Bridge
         }
         if (type == L"startRestore")
         {
+            if (RejectIfTargetChangeBusy(context, L"开始还原")) return;
             const bool staticHash = (context.Mode == ActiveMode::SetExtract);
             const std::wstring& hashDirectory =
-                staticHash ? context.StaticHashDir : context.Paths.HashDir;
+                staticHash ? context.Workspace.StaticHashDir : context.Workspace.Paths.HashDir;
             const std::wstring exe = RequireTarget(context);
             if (exe.empty())
             {
                 return;
             }
-            if (!context.ExtractProbe.exists)
+            if (!context.Workspace.ExtractProbe.exists)
             {
                 NotifyToast(L"warn", L"尚未解包 XP3",
                             ((staticHash ? L"请先执行步骤2（提取动态 XP3 资源）："
                                          : L"请先执行步骤1（提取动态 XP3 资源）：") +
-                             context.Paths.ExtractDir)
+                             context.Workspace.Paths.ExtractDir)
                                 .c_str());
                 return;
             }
@@ -2277,7 +1717,7 @@ namespace Bridge
                 return;
             }
 
-            std::wstring outputDir = context.Paths.RestoreDir;
+            std::wstring outputDir = context.Workspace.Paths.RestoreDir;
             unsigned int threads = 4u;
             bool keepUnresolved = false;
             bool inferNames = false;
@@ -2288,7 +1728,7 @@ namespace Bridge
                 {
                     const bool isAbs = (rawOut.size() >= 2u && rawOut[1] == L':') ||
                                        (rawOut.size() >= 2u && (rawOut[0] == L'\\' || rawOut[0] == L'/'));
-                    outputDir = isAbs ? rawOut : JoinPath(context.Paths.GameDir, rawOut);
+                    outputDir = isAbs ? rawOut : JoinPath(context.Workspace.Paths.GameDir, rawOut);
                 }
                 const int parsedThreads = static_cast<int>(opts->MemberNumber("threads", 4.0));
                 if (parsedThreads >= 1 && parsedThreads <= 32)
@@ -2302,8 +1742,8 @@ namespace Bridge
             if (!context.RestoreWindow || !::IsWindow(context.RestoreWindow))
             {
                 Restore::WindowOptions options;
-                options.GameDirectory = context.Paths.GameDir;
-                options.SourceDirectory = context.Paths.ExtractDir;
+                options.GameDirectory = context.Workspace.Paths.GameDir;
+                options.SourceDirectory = context.Workspace.Paths.ExtractDir;
                 options.HashDirectory = hashDirectory;
                 options.DefaultOutputDirectory = outputDir;
                 options.LogDirectory = Host::LogDirectory();
@@ -2313,8 +1753,8 @@ namespace Bridge
             }
 
             std::wstring startError;
-            if (!Restore::StartRestoreWithOptions(context.RestoreWindow, context.Paths.GameDir,
-                                                  context.Paths.ExtractDir, hashDirectory, outputDir,
+            if (!Restore::StartRestoreWithOptions(context.RestoreWindow, context.Workspace.Paths.GameDir,
+                                                  context.Workspace.Paths.ExtractDir, hashDirectory, outputDir,
                                                   threads, keepUnresolved, inferNames, startError))
             {
                 NotifyToast(L"error", L"无法启动还原", startError.c_str());
@@ -2340,20 +1780,20 @@ namespace Bridge
             // 真正的采集控制台是注入模块自己的窗口；这里走与原版「动态 Hash 收集」同一条路径。
             OnStep2(context);
             NotifyOverlay(L"collect", true);
-            Emit(CollectSnapshotJson(context, context.Stage >= 2));
+            Emit(CollectSnapshotJson(context, context.Workspace.Stage >= 2));
             NotifyToast(L"info", L"已启动 Hash 收集",
                         L"游戏与收集面板由注入模块提供，本页显示的是宿主状态。");
             return;
         }
         if (type == L"openCollectDir")
         {
-            if (context.Paths.HashDir.empty() || ::GetFileAttributesW(context.Paths.HashDir.c_str()) ==
+            if (context.Workspace.Paths.HashDir.empty() || ::GetFileAttributesW(context.Workspace.Paths.HashDir.c_str()) ==
                                                      INVALID_FILE_ATTRIBUTES)
             {
                 NotifyToast(L"warn", L"目录不存在", L"还没有生成 Hash 输出目录。");
                 return;
             }
-            Host::OpenInExplorer(context.Window, context.Paths.HashDir);
+            Host::OpenInExplorer(context.Window, context.Workspace.Paths.HashDir);
             return;
         }
         if (type == L"clearCollectFiles")
@@ -2364,14 +1804,14 @@ namespace Bridge
                 NotifyToast(L"warn", L"任务正在运行", L"请先等待当前任务结束后再清空采集文件。");
                 return;
             }
-            if (context.Paths.HashDir.empty() ||
-                ::GetFileAttributesW(context.Paths.HashDir.c_str()) == INVALID_FILE_ATTRIBUTES)
+            if (context.Workspace.Paths.HashDir.empty() ||
+                ::GetFileAttributesW(context.Workspace.Paths.HashDir.c_str()) == INVALID_FILE_ATTRIBUTES)
             {
                 NotifyToast(L"info", L"无需清空", L"Hash 输出目录尚不存在或已为空。");
                 return;
             }
             std::wstring cleanErr;
-            if (!::Yua::RemoveDirectoryTree(context.Paths.HashDir, cleanErr))
+            if (!::Yua::RemoveDirectoryTree(context.Workspace.Paths.HashDir, cleanErr))
             {
                 NotifyToast(L"error", L"清空失败", cleanErr.c_str());
                 return;
@@ -2381,8 +1821,8 @@ namespace Bridge
             UpdateOverview(context);
             Emit(CollectSnapshotJson(context, false));
             NotifyWorkspace(context);
-            Host::LogLine(Log::Level::Info, L"[YuaExtract] 已清空 Hash 采集目录：" + context.Paths.HashDir);
-            NotifyToast(L"info", L"已清空采集目录", context.Paths.HashDir.c_str());
+            Host::LogLine(Log::Level::Info, L"[YuaExtract] 已清空 Hash 采集目录：" + context.Workspace.Paths.HashDir);
+            NotifyToast(L"info", L"已清空采集目录", context.Workspace.Paths.HashDir.c_str());
             return;
         }
         if (type == L"stopGame")
@@ -2440,7 +1880,7 @@ namespace Bridge
                 const bool confirmed = document.MemberBool("confirmed", false);
                 if (!confirmed)
                 {
-                    const std::wstring staticOutput = JoinPath(context.Paths.GameDir, L"ExtractKey_Output\\Static");
+                    const std::wstring staticOutput = JoinPath(context.Workspace.Paths.GameDir, L"ExtractKey_Output\\Static");
                     const std::wstring warning =
                         L"即将从目标游戏内嵌资源中提取静态 Key。\r\n\r\n"
                         L"目标 EXE：\r\n" + exe + L"\r\n\r\n"
@@ -2507,12 +1947,12 @@ namespace Bridge
                 if (accepted)
                 {
                     Host::LogLine(Log::Level::Info, L"[YuaExtract] 模式1 步骤1：先做静态 Key 提取，再重试加载扩展集");
-                    context.StageNote = L"正在提取静态 Key，随后自动重试加载扩展集……";
+                    context.Workspace.StageNote = L"正在提取静态 Key，随后自动重试加载扩展集……";
                     context.RenderedOverview.clear();
                     UpdateOverview(context);
                     if (!Host::RunStaticKeyExtractionForTarget(context.Window, true))
                     {
-                        context.StageNote = L"静态 Key 提取未执行或失败，已停止本次步骤1。";
+                        context.Workspace.StageNote = L"静态 Key 提取未执行或失败，已停止本次步骤1。";
                         context.RenderedOverview.clear();
                         UpdateOverview(context);
                         NotifyWorkspace(context);
@@ -2540,7 +1980,7 @@ namespace Bridge
                 if (accepted)
                 {
                     Host::LogLine(Log::Level::Warn, L"[YuaExtract] 模式1 步骤1：用户选择强行使用未校验的扩展集");
-                    context.StageNote = L"扩展集未能校验归属（用户已确认强行使用）";
+                    context.Workspace.StageNote = L"扩展集未能校验归属（用户已确认强行使用）";
                     BeginStaticHashJob(context, true);
                     NotifyWorkspace(context);
                     NotifyJob(context);
@@ -3054,50 +2494,13 @@ namespace Bridge
                 RejectMessage(L"无法读取消息体");
                 return S_OK;
             }
-            const std::wstring wide = TakeCoString(rawJson);
-            const std::string json = ToUtf8(wide);
-            if (json.size() > kMaxMessageBytes)
-            {
-                RejectMessage(L"消息超过 262144 字节");
-                return S_OK;
-            }
-
             JsonValue document;
-            if (!ParseJson(json, document))
+            if (const wchar_t* error = ReadRequest(ToUtf8(TakeCoString(rawJson)), document))
             {
-                RejectMessage(L"消息不是合法 JSON 对象");
+                RejectMessage(error);
                 return S_OK;
             }
-            if (document.kind == JsonValue::Kind::String)
-            {
-                JsonValue inner;
-                if (ParseJson(document.text, inner))
-                {
-                    document = std::move(inner);
-                }
-            }
-            if (document.kind != JsonValue::Kind::Object)
-            {
-                RejectMessage(L"消息不是合法 JSON 对象");
-                return S_OK;
-            }
-            if (document.MemberNumber("protocolVersion", 0.0) != 1.0)
-            {
-                RejectMessage(L"protocolVersion 不是 1");
-                return S_OK;
-            }
-            const std::wstring id = document.MemberText("id");
             const std::wstring type = document.MemberText("type");
-            if (id.empty() || id.size() > 64u)
-            {
-                RejectMessage(L"id 为空或超过 64 字符");
-                return S_OK;
-            }
-            if (type.empty() || !IsKnownRequest(type))
-            {
-                RejectMessage(L"type 不在允许列表里");
-                return S_OK;
-            }
 
             // 到这一步已经是可信请求：分发到真实后端。异常不允许把 UI 线程带走。
             struct WebViewRequestScope
@@ -3341,16 +2744,7 @@ namespace Bridge
     void Detach()
     {
         State& state = S();
-        ::InterlockedExchange(&state.onlineCancel, 1);
-        // 等在线线程退出（最多 3 秒）：COM 对象必须在无人使用后再释放。
-        for (int i = 0; i < 60; ++i)
-        {
-            if (::InterlockedCompareExchange(&state.onlineActive, 0, 0) == 0)
-            {
-                break;
-            }
-            ::Sleep(50);
-        }
+        TryStopOnlineWork();
         Host::SetLogSink(nullptr);
         Host::SetNoticeSink(nullptr);
         state.ready = false;
@@ -3391,16 +2785,6 @@ namespace Bridge
         state.main = nullptr;
         state.lastWorkspace.clear();
         state.lastLibrary.clear();
-    }
-
-    void HandleWork(UiContext& context, LPARAM parameter)
-    {
-        OnlineWork* work = reinterpret_cast<OnlineWork*>(parameter);
-        if (work == nullptr)
-        {
-            return;
-        }
-        HandleOnlineWork(context, work);
     }
 
     // 强制纯 Win32 模式：命令行 --legacy-win32 或环境变量 YUA_LEGACY_WIN32=1。

@@ -204,6 +204,9 @@
     <ClCompile Include="HashNameMiner.cpp" />
     <ClCompile Include="HashNameRestorer.cpp" />
     <ClCompile Include="YuaExtractWorkspace.cpp" />
+    <ClCompile Include="DesktopWorkspace.cpp" />
+    <ClCompile Include="DesktopJob.cpp" />
+    <ClCompile Include="WorkspaceProbeService.cpp" />
     <ClCompile Include="YuaExtractMainWindow.cpp" />
     <ClCompile Include="YuaRestoreWindow.cpp" />
     <!-- 扩展集「在线更新」：WinHTTP 拉取 + 信任链校验（§14）。winhttp.lib 在 .cpp 里用
@@ -240,6 +243,10 @@
     <ClInclude Include="HashNameMiner.h" />
     <ClInclude Include="HashNameRestorer.h" />
     <ClInclude Include="YuaExtractWorkspace.h" />
+    <ClInclude Include="DesktopWorkspace.h" />
+    <ClInclude Include="DesktopJob.h" />
+    <ClInclude Include="DesktopProtocol.h" />
+    <ClInclude Include="WorkspaceProbeService.h" />
     <ClInclude Include="YuaExtractHost.h" />
     <ClInclude Include="YuaExtractMainWindow.h" />
     <ClInclude Include="YuaRestoreWindow.h" />

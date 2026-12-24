@@ -7,12 +7,11 @@ import type {
   BatchSnapshot,
   ConfirmSpec,
   DownloadSource,
-  ExtractMode,
   ExtensionEntry,
   HostEvent,
   HostInfo,
   HostPayload,
-  HostRequest,
+  HostUiState,
   Locale,
   LogEntry,
   OverlayId,
@@ -32,19 +31,16 @@ export interface ToastItem {
   body: string;
 }
 
-export interface UiState {
+export interface UiState extends HostUiState {
   locale: Locale;
   theme: Theme;
   accent: string;
   inkMode: InkMode;
   ink: string;
   tab: TabId;
-  mode: ExtractMode;
   info: HostInfo | null;
   workspace: WorkspaceSnapshot;
   library: ExtensionEntry[];
-  selectedPublisher: string | null;
-  selectedTitle: string | null;
   logs: LogEntry[];
   logOpen: boolean;
   sideWidth: number;
@@ -74,18 +70,6 @@ export interface UiState {
   downloadSources: DownloadSource[];
   selfCheck: SelfCheckItem[];
   notes: string;
-  sourceOverride: string;
-  testOverride: string;
-  lastAction: string;
-  dryRunNote: string;
-  draftMeta: {
-    publisher: string;
-    title: string;
-    contributor: string;
-    version: string;
-    date: string;
-    comment: string;
-  };
   dropping: boolean;
   confirm: ConfirmSpec | null;
   palette: boolean;
@@ -242,7 +226,7 @@ function reducer(state: UiState, action: Action): UiState {
       return { ...state, toasts: [...filtered, next].slice(-3) };
     }
     case "restoreTasks":
-      return { ...state, restoreTasks: ev.tasks, restoreStats: ev.stats, mining: ev.mining };
+      return { ...state, restoreTasks: ev.tasks, restoreStats: ev.stats, mining: ev.mining ?? undefined };
     case "collect":
       return { ...state, collect: ev };
     case "batch": {
@@ -277,13 +261,8 @@ function reducer(state: UiState, action: Action): UiState {
           },
         },
       };
-    case "uiSync": {
-      // Explicit navigation arrives as a single field. Older hosts also send
-      // the Win32 tab and log drawer state in unrelated business snapshots.
-      if (Object.keys(ev.patch).length === 1) return { ...state, ...ev.patch };
-      const { tab, logOpen, ...patch } = ev.patch;
-      return { ...state, ...patch };
-    }
+    case "uiSync":
+      return { ...state, ...ev.patch };
     default:
       return state;
   }
@@ -357,7 +336,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const send = useCallback((msg: HostPayload, files?: File[]) => {
     if (!bridgeRef) bridgeRef = createHostBridge();
-    bridgeRef.post(Object.assign({ id: nextReqId() }, msg) as HostRequest, files);
+    bridgeRef.post({ ...msg, id: nextReqId() }, files);
   }, []);
 
   const set = useCallback((patch: Partial<UiState>) => dispatch({ type: "patch", patch }), []);

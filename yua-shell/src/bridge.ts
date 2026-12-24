@@ -1,6 +1,6 @@
-import type { DownloadSource, HostEvent, HostRequest } from "./types";
+import { PROTOCOL_VERSION, type DownloadSource, type DraftMeta, type HostCommand, type HostEvent, type HostRequest, type UiSyncPatch } from "./types";
 
-export const PROTOCOL_VERSION = 1;
+export { PROTOCOL_VERSION };
 
 // Demo/mock code is a build-time property, not a runtime query flag: a production
 // `vite build` compiles IS_DEMO_BUILD to `false`, so no query flag can turn the
@@ -13,7 +13,7 @@ export type HostBridgeMode = "webview2" | "mock" | "unavailable";
 export interface HostBridge {
   available: boolean;
   mode: HostBridgeMode;
-  post(msg: HostRequest, files?: File[]): void;
+  post(msg: HostCommand, files?: File[]): void;
   subscribe(fn: (ev: HostEvent) => void): () => void;
 }
 
@@ -66,13 +66,38 @@ function isDownloadSources(value: unknown): value is DownloadSource[] {
   return true;
 }
 
+function isDraftMeta(value: unknown): value is DraftMeta {
+  return isRecord(value) && typeof value.publisher === "string" && typeof value.title === "string" &&
+    typeof value.contributor === "string" && typeof value.version === "string" &&
+    typeof value.date === "string" && typeof value.comment === "string";
+}
+
+function readUiPatch(raw: Record<string, unknown>): UiSyncPatch {
+  // Older hosts include Win32 navigation in every snapshot. Only standalone
+  // navigation commands can change the current shell tab or log drawer.
+  const { tab, logOpen, mode, selectedPublisher, selectedTitle, draftMeta } = raw;
+  if (Object.keys(raw).length === 1) {
+    if (tab === "home" || tab === "make" || tab === "library" || tab === "about") return { tab };
+    if (typeof logOpen === "boolean") return { logOpen };
+  }
+  const patch: UiSyncPatch = {};
+  if (mode === "classic" || mode === "extension" || mode === "studio") patch.mode = mode;
+  if (selectedPublisher === null || typeof selectedPublisher === "string") patch.selectedPublisher = selectedPublisher;
+  if (selectedTitle === null || typeof selectedTitle === "string") patch.selectedTitle = selectedTitle;
+  if (isDraftMeta(draftMeta)) patch.draftMeta = draftMeta;
+  for (const key of ["sourceOverride", "testOverride", "lastAction", "dryRunNote"] as const) {
+    if (typeof raw[key] === "string") patch[key] = raw[key];
+  }
+  return patch;
+}
+
 function parseEvent(data: unknown): HostEvent | null {
   try {
     const raw: unknown = typeof data === "string" ? JSON.parse(data) : data;
     if (!isRecord(raw)) return null;
     const { type } = raw;
     if (typeof type !== "string" || !Object.prototype.hasOwnProperty.call(EVENT_TYPES, type)) return null;
-    if (type === "uiSync" && !isRecord(raw.patch)) return null;
+    if (type === "uiSync") return isRecord(raw.patch) ? { type, patch: readUiPatch(raw.patch) } : null;
     if (type === "downloadSources" && (!isDownloadSources(raw.sources) || !raw.sources.length)) return null;
     if (type === "hello" && (!isRecord(raw.info) ||
         (raw.info.downloadSources !== undefined && !isDownloadSources(raw.info.downloadSources)))) return null;
@@ -80,6 +105,10 @@ function parseEvent(data: unknown): HostEvent | null {
   } catch {
     return null;
   }
+}
+
+function request(command: HostCommand): HostRequest {
+  return { ...command, protocolVersion: PROTOCOL_VERSION };
 }
 
 export function createHostBridge(): HostBridge {
@@ -94,7 +123,7 @@ export function createHostBridge(): HostBridge {
       available: true,
       mode: "webview2",
       post(msg, files) {
-        const data = { protocolVersion: PROTOCOL_VERSION, ...msg };
+        const data = request(msg);
         if (files?.length && wv.postMessageWithAdditionalObjects) {
           try {
             wv.postMessageWithAdditionalObjects(data, files);
@@ -127,22 +156,21 @@ export function createHostBridge(): HostBridge {
   }
 
   // Mock path is installed by mock/backend.ts
-  const listeners = new Set<(ev: HostEvent) => void>();
-  const mock: HostBridge = {
+  return {
     available: false,
     mode: "mock",
-    post(msg: HostRequest) {
-      window.dispatchEvent(new CustomEvent("yua-host-request", { detail: msg }));
+    post(msg) {
+      window.dispatchEvent(new CustomEvent("yua-host-request", { detail: request(msg) }));
     },
-    subscribe(fn: (ev: HostEvent) => void) {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
+    subscribe(fn) {
+      const handler = (ev: Event) => {
+        const parsed = parseEvent((ev as CustomEvent<unknown>).detail);
+        if (parsed) fn(parsed);
+      };
+      window.addEventListener("yua-host-event", handler);
+      return () => window.removeEventListener("yua-host-event", handler);
     },
   };
-  window.addEventListener("yua-host-event", ((ev: CustomEvent<HostEvent>) => {
-    listeners.forEach((l) => l(ev.detail));
-  }) as EventListener);
-  return mock;
 }
 
 export function emitHostEvent(ev: HostEvent) {

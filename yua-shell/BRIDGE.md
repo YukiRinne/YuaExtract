@@ -1,21 +1,22 @@
 # YuaExtract WebView2 bridge
 
-The shell talks to the Win32 loader exclusively through `window.chrome.webview`.
-Every UI action is a JSON `HostRequest`. Every native notification is a JSON `HostEvent`.
-In development and demo builds, `src/mock/backend.ts` handles the same messages when WebView2 is missing. Production builds show a no-host diagnostic instead.
+The shell exchanges `HostRequest` and `HostEvent` objects with the Win32 loader through `window.chrome.webview`.
+Development, demo and test builds can use `src/mock/backend.ts` when WebView2 is missing. Production builds show a no-host diagnostic.
 
 ## Transport
 
 ```
-UI  →  chrome.webview.postMessage({ protocolVersion: 1, ...HostRequest })
+UI  →  chrome.webview.postMessage({ ...command, protocolVersion: 1 })
 C++ →  webview.PostWebMessageAsJson(JSON_UTF16(HostEvent))
 ```
 
-Important: `chrome.webview.postMessage` must receive a plain JS object, **not** `JSON.stringify(...)`. Passing a string causes WebView2 to wrap it as a JSON string literal in `get_WebMessageAsJson()`, which is not a JSON object. `YuaWebViewBridge.inl` also includes a defensive string-unwrapping fallback.
+Components send a `HostPayload` containing `type` and the action fields. The store adds a string `id` to form a `HostCommand`. Both transports add `protocolVersion: 1` to form the `HostRequest`. Pass the plain object to WebView2, which serializes it once. The native reader checks the request type, limits the ID to 1–64 UTF-16 code units and caps the serialized request at 262,144 UTF-8 bytes.
 
-Each `HostRequest` has an `id` string the host may echo in related logs. Events are not request/response paired; the host pushes state (`workspace`, `job`, `log`, …) whenever it changes.
+Subscribe before sending `ready`. Every handshake, including a page reload, resets snapshot deduplication and sends `hello`, `batch`, `workspace`, `library` and the complete `uiSync.patch`. Subsequent events carry state changes independently of request IDs.
 
-Types live in `src/types.ts` (`HostRequest`, `HostEvent`).
+The full `HostUiState` contains `mode`, `selectedPublisher`, `selectedTitle`, `sourceOverride`, `testOverride`, `draftMeta`, `lastAction` and `dryRunNote`. Missing fields in a partial patch keep their previous values. A `null` selection clears the corresponding field, and an empty string clears a directory override. The shell accepts navigation only as a single-field patch such as `{ "tab": "home" }` or `{ "logOpen": false }`. This preserves the current tab and log drawer when older hosts include navigation in a business snapshot.
+
+The TypeScript definitions live in [src/types.ts](src/types.ts). The native and shell tests share [message samples](tests/protocol.samples.mjs). From the repository root, run `node yua-shell/tests/protocol.test.mjs` for the contract checks or `node yua-shell/tests/run.mjs` for the contract and browser suites.
 
 ## Requests the C++ side must handle
 
@@ -23,20 +24,20 @@ Types live in `src/types.ts` (`HostRequest`, `HostEvent`).
 |---|---|---|---|
 | `ready` | Every page subscription, including reload | Reset snapshot deduplication and send the current state | `hello`, `batch`, `workspace`, `library`, `uiSync` |
 | `browseExe` | 「选择」 | Native open-file dialog (`*.exe`) | `picked {kind:exe}` + `workspace` |
-| `setTarget` | Drag-drop or path typed | Validate PE, set workspace = game dir | `workspace`, `log` |
+| `setTarget` | Drop, type or clear a path | Validate the target and select its workspace. An empty `path` clears the target. | `workspace`, `uiSync` |
 | `setMode` | Mode pills | Confirm the effective mode, including on rejection | `uiSync` with `mode` |
 | `selectExtension` | Publisher / title lists | Confirm the effective selection after refreshing the list or rejecting a change | `uiSync` with `selectedPublisher` and `selectedTitle` |
 | `runStep` | 步骤 1/2/3 | Mode-dependent (see below) | `job`, `overlayHint`, `log`, `workspace` |
 | `checkStatus` | 检查状态 | Probe output dirs / mapping counts | `workspace`, `toast` |
 | `openWorkspace` / `openRestoreDir` / `openRestoreReport` | Aux buttons | `ShellExecute` the path | `toast` on failure |
-| `cleanDirs` | 清理目录 | Delete Extractor / Hash / Restore / StaticHash outputs (refuse if restore window is running) | `workspace`, `toast` |
+| `cleanDirs` | 清理目录 | Delete Extractor / Hash / Restore outputs when idle | `workspace`, `toast` |
 | `cancelJob` | 取消 | Cooperative cancel of generate / static-table / dry-run / online | `job {cancelling→idle}` |
 | `generateSet` | 生成当前游戏扩展集 | Merge mapping logs → `rules.int` | `job`, `log` |
-| `saveMeta` | 编辑信息 OK | Store publisher/title/contributor/version/date/comment | `toast` |
+| `saveMeta` | 编辑信息 OK | Store publisher/title/contributor/version/date/comment | `uiSync` with the accepted `draftMeta`, `toast` |
 | `dryRunSet` | 测试当前扩展集 | Read-only restore projection | `job` |
 | `installSet` | 安装到扩展集库 | Copy archive into `ExtensionLibrary\<会社>\<作品>\` | `library`, `toast` |
 | `openDraftDir` / `openLibraryRoot` / `openSelectedSet` | Directory buttons | Explorer | `toast` on miss |
-| `pickSourceDir` / `pickTestDir` | Custom dirs | Folder picker | `picked`, `workspace` |
+| `pickSourceDir` / `pickTestDir` | Choose or clear a directory override | Open the folder picker, or clear the override directly when `clear: true` | `picked` with kind `source` or `test` and the resulting path (empty after clearing) |
 | `refreshLibrary` | 刷新列表 | Rescan library + manifest | `library` |
 | `selfCheck` | 运行环境自检 | Seven read-only checks | `selfCheck` |
 | `readNotes` | 扩展集留言 | Decode META comment (do not decode archive on every paint) | `notes` |
@@ -49,8 +50,9 @@ Types live in `src/types.ts` (`HostRequest`, `HostEvent`).
 | `enqueueXp3` | Batch picker / drop | Native multiselect or trusted WebView2 File objects; preserve full XP3 paths | `batch` |
 | `startBatch` / `stopBatch` | Batch extractor window | Start a managed single-worker session / cancel after the current resource completes | `batch` |
 | `openLegacy` | 原版功能 | Open upstream loader dialog (`extractor`/`dumper`/`hashRestore`/`keyStatic`/`repack`) | `overlayHint {legacy}` |
+| `confirmReply` | The user answers a `hostConfirm` dialog | Echo its `action` with the boolean `accepted` decision | Depends on the action |
 | `windowControl` | Titlebar drag / resize / min / max / close | Native Win32 window state & `WM_SYSCOMMAND` move/resize | — |
-| `failDemo` | Screenshot / QA only | Optional; host may ignore | — |
+| `failDemo` | Screenshot / QA only | The production host rejects this request | `toast` |
 
 ### `runStep` semantics
 
@@ -72,23 +74,23 @@ Types live in `src/types.ts` (`HostRequest`, `HostEvent`).
 
 | type | Payload | Notes |
 |---|---|---|
-| `hello` | `HostInfo` | Product, paths, build fingerprint, online base + `defaultOnlineBase` + `downloadSources` |
+| `hello` | `info: HostInfo` | Product, paths, build fingerprint, online base + `defaultOnlineBase` + `downloadSources` |
 | `downloadSources` | `{ sources: DownloadSource[] }` | Pushed after saving or resetting mirror sources |
-| `workspace` | `WorkspaceSnapshot` | Target, dirs, readiness flags, attribution, restore rate |
-| `library` | `ExtensionEntry[]` | Installed archives (metadata only — no archive decode on timer) |
+| `workspace` | `workspace: WorkspaceSnapshot` | Target, dirs, readiness flags, attribution, restore rate |
+| `library` | `entries: ExtensionEntry[]` | Installed archive metadata. Selection arrives in `uiSync`. |
 | `remoteIndex` | items + base + optional error | Diff classes: `new` / `same` / `update` / `local-richer` |
 | `job` | kind, status, 0–1 progress, text, error | Drives the shared progress rail |
-| `log` | level, source, message, ts | Append-only; UI virtualizes |
+| `log` | `entry` containing level, source, message, ts | The shell assigns the log ID. |
 | `toast` | level, title, body | Transient |
-| `restoreTasks` | tasks + `RestoreStats` + optional mining line | Push from worker threads, not the UI thread |
+| `restoreTasks` | `tasks`, `stats: RestoreStats` and optional `mining` | The shell clears the mining line when `mining` is absent or `null`. |
 | `collect` | pid, uptime, two counters, two log tails | Tails may be last ~1000 lines |
 | `batch` | tasks, stats, sessionId, batchId, state, busy, error, outputDir | Independent from `job`; `busy` remains true while interrupted writes may still be active |
 | `selfCheck` | 7 items | Read-only; never mutate disk except a temp probe file that is deleted |
-| `notes` | text | Comment / contributor block |
+| `notes` | `text` and optional `contributor`, `version`, `date`, `comment` | The notes dialog displays `text`. |
 | `picked` | kind + path | Dialog results |
 | `overlayHint` | overlay id + open | Host asks the shell to show restore/collect/batch/legacy |
-| `hostConfirm` | `action` + `title` + `body` + `ok` + `cancel` + optional `danger` | Host asks the shell to show a confirm dialog; the shell replies with the `confirmReply` request (`action` + `accepted`) |
-| `uiSync` | `patch` with mode, selection, sourceOverride, testOverride, draftMeta, lastAction or dryRunNote | The shell applies host-confirmed values. Only an explicit single-field patch can change tab or logOpen. |
+| `hostConfirm` | `action` + `title` + `body` + `ok` + `cancel` + optional `danger` | The shell displays the confirmation dialog and sends `confirmReply`. |
+| `uiSync` | `patch: UiSyncPatch` | Host-confirmed state or an explicit navigation command. See [Transport](#transport). |
 
 ## Managed batch extraction
 
