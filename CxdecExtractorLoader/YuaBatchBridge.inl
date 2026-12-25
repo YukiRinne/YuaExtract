@@ -34,13 +34,45 @@
         });
     }
 
+    void RenderLegacyBatch(UiContext& context, const BatchHost::Snapshot& batch)
+    {
+        if (!batch.busy)
+        {
+            SetTaskIdle(context);
+            if (batch.state == L"interrupted") SetTaskText(context, L"批量任务已中断");
+            else if (batch.state == L"failed")
+                SetTaskText(context, batch.error.empty() ? L"批量任务失败" : L"批量任务失败  " + batch.error);
+            return;
+        }
+
+        // 与网页的 stats.batch 一致，按已结束的任务数显示进度。
+        const auto finished = std::count_if(batch.tasks.begin(), batch.tasks.end(), [](const auto& task) {
+            using BatchIpc::TaskState;
+            return task.state == TaskState::Done || task.state == TaskState::Failed || task.state == TaskState::Cancelled;
+        });
+        const auto total = batch.tasks.size();
+        SetTaskProgress(context, total ? static_cast<unsigned int>(100ULL * finished / total) : 0);
+        const bool cancelling = batch.state == L"cancelling";
+        const bool interrupted = batch.state == L"interrupted";
+        std::wstring stage = L"批量任务";
+        if (cancelling) stage = L"正在取消批量任务";
+        else if (interrupted) stage = L"批量任务已中断，正在等待退出";
+        else if (batch.state == L"preparing") stage = L"正在准备批量任务";
+        SetTaskText(context, stage + L"  " + std::to_wstring(finished) + L"/" + std::to_wstring(total));
+        ::EnableWindow(::GetDlgItem(context.Window, IDC_YUA_TASK_CANCEL), !cancelling && !interrupted);
+    }
+
     void PollBatch(UiContext& context, bool force)
     {
         const auto batch = context.Batch.Get();
         if (!force && batch.revision == context.BatchRevision) return;
         context.BatchRevision = batch.revision;
-        Emit(BatchSnapshotJson(batch));
-        SetJobInteractionLocked(context, TargetChangeBusy(context));
+        if (!context.LegacyReady) Emit(BatchSnapshotJson(batch));
+        else if ((batch.busy || context.BatchWasBusy) && !ActiveJob(context))
+        {
+            RenderLegacyBatch(context, batch);
+            SetJobInteractionLocked(context, batch.busy);
+        }
         if (context.BatchWasBusy && !batch.busy)
         {
             RefreshProbes(context, false);

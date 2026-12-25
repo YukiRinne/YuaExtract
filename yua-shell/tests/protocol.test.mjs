@@ -39,7 +39,9 @@ test('shared protocol examples cover every TypeScript request, event and native 
 
 test('WebView and mock transports exchange the same versioned objects and reload snapshots', async (t) => {
   const server = await createServer({
-    root, configFile: false, logLevel: 'error', server: { middlewareMode: true, hmr: false, watch: null },
+    root, mode: 'test', configFile: false, logLevel: 'error', server: { middlewareMode: true, hmr: false, watch: null },
+    // This SSR-only server must not invalidate the browser suite's prebundled React modules.
+    optimizeDeps: { noDiscovery: true },
   });
   t.after(() => server.close());
   const { createHostBridge } = await server.ssrLoadModule('/src/bridge.ts');

@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$Toolset,
-    [switch]$KeepWork
+    [switch]$KeepWork,
+    [switch]$DesktopOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,9 +55,11 @@ try {
     $coreObj = Join-Path $work 'core-obj'
     $uiObj = Join-Path $work 'ui-obj'
     $child = Join-Path $work 'child'
-    New-Item -ItemType Directory -Path $child | Out-Null
-    Build-Project 'CxdecExtractor' $coreOutput $coreObj
-    Build-Project 'CxdecExtractorUI' $child $uiObj
+    if (!$DesktopOnly) {
+        New-Item -ItemType Directory -Path $child | Out-Null
+        Build-Project 'CxdecExtractor' $coreOutput $coreObj
+        Build-Project 'CxdecExtractorUI' $child $uiObj
+    }
 
     $compilerOptions = @('/nologo', '/std:c++20', '/utf-8', '/EHsc', '/MT', '/DUNICODE', '/D_UNICODE',
         '/D_CRT_SECURE_NO_WARNINGS', "/I$repository", "/I$repository/Common",
@@ -80,6 +83,12 @@ try {
             ForEach-Object { Join-Path $repository $_ }
         Build-Test 'workspace-probe' $workspaceSources
         Invoke-Checked '.\workspace-probe.exe' @()
+
+        Write-Host 'Desktop settings'
+        Build-Test 'desktop-settings' @((Join-Path $repository 'CxdecExtractorLoader/DesktopSettings.cpp'))
+        Invoke-Checked '.\desktop-settings.exe' @((Join-Path $work 'settings'))
+
+        if ($DesktopOnly) { return }
 
         Write-Host 'Host session lifecycle'
         Build-Test 'host-lifecycle' @() @('advapi32.lib', 'user32.lib')

@@ -6,7 +6,7 @@
 //
 // 设计约束（与 ARCHITECTURE.md §1.2 一致）：
 //   · 所有 ICoreWebView2* 调用都只发生在 UI 线程（窗口过程里）；后台线程只往
-//     CRITICAL_SECTION 保护的队列里塞 JSON，再 PostMessage 叫醒 UI 线程。
+//     加锁的队列里塞 JSON，再 PostMessage 叫醒 UI 线程。
 //   · 只信任 https://yua.local/ 这一个源；导航 / 新窗口 / 资源 / 消息四处都查。
 //   · 外壳缺失、WebView2 起不来时**退回纯 Win32 界面**，不伪造任何宿主事件。
 //   · 传给 JS 的每条事件都是 C++ 侧的真实状态（探测结果 / 任务进度 / 库清单），
@@ -22,7 +22,9 @@ namespace Bridge
     constexpr wchar_t kVirtualHost[] = L"yua.local";
     constexpr wchar_t kOriginPrefix[] = L"https://yua.local/";
     constexpr wchar_t kHostClass[] = L"YuaExtractWebHostWindow";
-    constexpr int kLegacyOffsetX = -32000;
+    constexpr UINT kFallbackMessage = WM_APP + 0x5D1;
+    constexpr UINT_PTR kHandshakeTimer = 5;
+    constexpr UINT kHandshakeTimeoutMs = 15000;
 
     long long NowMilliseconds()
     {
@@ -62,11 +64,12 @@ namespace Bridge
 
     struct State
     {
-        bool forcedLegacy = false;
         bool attached = false;
         bool comInitialized = false;
         bool hostCreated = false;
-        bool ready = false;
+        bool ready = false; // 只由当前页面的 ready 消息置位。
+        ULONGLONG handshakeDeadline = 0;
+        std::wstring fallback;
         bool resourceFilterAdded = false;
         HWND main = nullptr;
         HWND host = nullptr;
@@ -74,8 +77,8 @@ namespace Bridge
         ICoreWebView2Controller* controller = nullptr;
         ICoreWebView2* webview = nullptr;
         UiContext* context = nullptr;
-        CRITICAL_SECTION lock{};
-        bool lockReady = false;
+        std::mutex queueMutex;
+        HWND subscriber = nullptr;
         std::vector<std::string> pending;
         std::wstring lastWorkspace;
         std::wstring lastLibrary;
@@ -84,6 +87,7 @@ namespace Bridge
         std::vector<ExtensionSet::LibraryEntry> remoteEntries;
         std::unique_ptr<OnlineWork> online;
         bool pushPosted = false;
+        ULONGLONG closeReplyDeadline = 0;
         bool closeConfirmed = false;
     };
 
@@ -95,12 +99,25 @@ namespace Bridge
 
     bool UsingWebView()
     {
-        return S().hostCreated && !S().forcedLegacy;
+        return S().hostCreated;
+    }
+
+    // 重载间隙保留任务结果，由下一页或回退后的原生界面处理一次。
+    bool AwaitingPage()
+    {
+        return UsingWebView() && !S().ready;
     }
 
     bool OnlineWorkActive()
     {
         return S().online != nullptr;
+    }
+
+    DesktopJob* ActiveJob(UiContext& context)
+    {
+        if (context.Job.Lifecycle.Active()) return &context.Job.Lifecycle;
+        const auto& work = S().online;
+        return work ? &work->lifecycle : nullptr;
     }
 
     bool TryStopOnlineWork(DWORD timeout)
@@ -112,68 +129,90 @@ namespace Bridge
         return true;
     }
 
-    HWND HostWindow()
+    void FailClosed(const wchar_t* reason, const wchar_t* title, const std::wstring& body, HRESULT hr = S_OK);
+
+    bool ConfirmClose(HWND owner, const wchar_t* message)
     {
-        return S().host;
+        State& state = S();
+        if (state.closeConfirmed)
+        {
+            state.closeConfirmed = false;
+            return true;
+        }
+        // 重载期间宿主窗口仍在，但页面已退订，必须用原生确认框。
+        if (!state.ready) return Host::Confirm(owner, message, L"确认关闭");
+        // 只在用户再次尝试关窗时兜底。等用户阅读弹窗期间不能自行切换视图。
+        const auto now = ::GetTickCount64();
+        if (state.closeReplyDeadline && now >= state.closeReplyDeadline)
+        {
+            FailClosed(L"close-timeout", L"网页未响应上一次关闭请求。", L"已切换到 Win32 界面。");
+            return Host::Confirm(owner, message, L"确认关闭");
+        }
+        if (!state.closeReplyDeadline) state.closeReplyDeadline = now + kHandshakeTimeoutMs;
+        RequestConfirm(L"close-app", L"确认关闭", message, L"确认关闭", L"取消", true);
+        return false;
     }
 
-    bool CloseConfirmed()
+    // 后台日志可能在关窗时已拿到回调指针。订阅目标和消息队列共用同一把锁，
+    // 回调无须读取 UI 线程拥有的 COM 指针，也不依赖窗口的销毁顺序。
+    void SetSubscriber(HWND window)
     {
-        return S().closeConfirmed;
+        State& state = S();
+        std::lock_guard guard(state.queueMutex);
+        state.subscriber = window;
+        state.pending.clear();
+        state.pushPosted = false;
     }
-
-    int LayoutOffsetX()
-    {
-        return UsingWebView() ? kLegacyOffsetX : 0;
-    }
-
-    // ---------- 发出事件（任意线程） ----------
 
     void Emit(const std::string& json)
     {
         State& state = S();
-        if (!state.attached || !state.hostCreated || state.main == nullptr || !state.lockReady)
-        {
-            return;
-        }
-        bool shouldPost = false;
-        ::EnterCriticalSection(&state.lock);
+        std::lock_guard guard(state.queueMutex);
+        if (!state.subscriber) return;
         state.pending.push_back(json);
         if (!state.pushPosted)
         {
-            state.pushPosted = true;
-            shouldPost = true;
-        }
-        ::LeaveCriticalSection(&state.lock);
-        if (shouldPost)
-        {
-            ::PostMessageW(state.main, kPushMessage, 0, 0);
+            state.pushPosted = ::PostMessageW(state.subscriber, kPushMessage, 0, 0) != FALSE;
         }
     }
 
-    // 队列在 UI 线程排空，只有这里碰 ICoreWebView2::PostWebMessageAsJson。
     void HandlePush(UiContext& context)
     {
-        (void)context;
         State& state = S();
-        if (!state.lockReady)
-        {
-            return;
-        }
+        if (!state.ready || !state.webview || state.context != &context) return;
         std::vector<std::string> batch;
-        ::EnterCriticalSection(&state.lock);
-        batch.swap(state.pending);
-        state.pushPosted = false;
-        ::LeaveCriticalSection(&state.lock);
+        {
+            std::lock_guard guard(state.queueMutex);
+            batch.swap(state.pending);
+            state.pushPosted = false;
+        }
+        for (const auto& json : batch)
+        {
+            const HRESULT result = state.webview->PostWebMessageAsJson(ToWide(json).c_str());
+            if (FAILED(result))
+            {
+                FailClosed(L"post-message", L"无法向 WebView2 发送界面消息。", L"已切换到 Win32 界面。", result);
+                return;
+            }
+        }
+    }
 
-        if (!state.ready || state.webview == nullptr)
-        {
-            return;
-        }
-        for (const std::string& json : batch)
-        {
-            state.webview->PostWebMessageAsJson(ToWide(json).c_str());
-        }
+    void EndSubscription()
+    {
+        State& state = S();
+        state.ready = false;
+        state.closeReplyDeadline = 0;
+        state.closeConfirmed = false;
+        SetSubscriber(nullptr);
+    }
+
+    // 导航时重置订阅，旧页面未读的消息和待确认的关闭请求随页面一起失效。
+    void BeginHandshake()
+    {
+        State& state = S();
+        EndSubscription();
+        state.handshakeDeadline = ::GetTickCount64() + kHandshakeTimeoutMs;
+        ::SetTimer(state.main, kHandshakeTimer, kHandshakeTimeoutMs, nullptr);
     }
 
     // ---------- 快照 ----------
@@ -672,10 +711,6 @@ namespace Bridge
 
     void NotifyToast(const wchar_t* level, const wchar_t* title, const wchar_t* body)
     {
-        if (!UsingWebView())
-        {
-            return;
-        }
         Emit(JsonObject({
             { "type", JsonString(L"toast") },
             { "level", JsonString(level ? level : L"info") },
@@ -686,10 +721,6 @@ namespace Bridge
 
     void NotifyLog(Log::Level level, const std::wstring& text)
     {
-        if (!UsingWebView())
-        {
-            return;
-        }
         std::wstring source = L"YuaExtract";
         std::wstring message = text;
         if (message.size() > 2u && message[0] == L'[')
@@ -1114,9 +1145,15 @@ namespace Bridge
     {
         auto& work = S().online;
         if (!work || !work->lifecycle.Matches(timer)) return false;
-        if (context.Closing || context.ClosePending) return true;
+        if (context.Closing || context.ClosePending || AwaitingPage()) return true;
         if (work->lifecycle.TryFinish(timer))
         {
+            if (context.LegacyReady)
+            {
+                SetTaskIdle(context);
+                if (!work->ok && !work->lifecycle.Cancelled())
+                    SetTaskText(context, L"在线更新失败：" + work->error);
+            }
             HandleOnlineWork(context, std::move(work));
             SetJobInteractionLocked(context, TargetChangeBusy(context));
         }
@@ -1125,7 +1162,15 @@ namespace Bridge
             DesktopProgress progress;
             if (work->lifecycle.TakeProgress(progress))
             {
-                Emit(JobJson(work->JobName(), L"running", progress.Percent / 100.0, progress.Stage, {}));
+                if (context.LegacyReady)
+                {
+                    SetTaskProgress(context, progress.Percent);
+                    SetTaskText(context, progress.Stage);
+                }
+                else
+                {
+                    Emit(JobJson(work->JobName(), L"running", progress.Percent / 100.0, progress.Stage, {}));
+                }
             }
         }
         return true;
@@ -1275,18 +1320,27 @@ namespace Bridge
         }
         if (type == L"ready")
         {
-            // 首次加载或页面重载后，旧页面和握手前的快照都不能作为去重依据。
-            S().lastWorkspace.clear();
-            S().lastLibrary.clear();
+            auto& state = S();
+            const bool firstReady = !state.ready;
+            if (firstReady)
+            {
+                ::KillTimer(state.main, kHandshakeTimer);
+                state.handshakeDeadline = 0;
+                SetSubscriber(state.main);
+                state.ready = true;
+            }
+            // 同页重复 ready 仍应重发快照，但不能清空尚未送达的回执。
+            state.lastWorkspace.clear();
+            state.lastLibrary.clear();
             Emit(HelloJson(context));
             PollBatch(context, true);
             NotifyWorkspace(context);
             NotifyLibrary(context);
             NotifyUi(context, nullptr);
-            if (context.Job.Lifecycle.Active() || OnlineWorkActive()) NotifyJob(context);
+            if (ActiveJob(context)) NotifyJob(context);
             else if (context.RestoreWindow && Restore::IsRestoreRunning(context.RestoreWindow))
                 NotifyRestore(context, Restore::kStateRunning, 0);
-            Host::LogLine(Log::Level::Info, L"[YuaExtract] WebView2 壳已就绪");
+            if (firstReady) Host::LogLine(Log::Level::Info, L"[desktop] web-ready");
             return;
         }
         if (type == L"failDemo")
@@ -1923,11 +1977,11 @@ namespace Bridge
             const bool accepted = document.MemberBool("accepted", false);
             if (action == L"close-app")
             {
-                if (accepted && context.Window != nullptr && ::IsWindow(context.Window))
-                {
-                    S().closeConfirmed = true;
-                    ::PostMessageW(context.Window, WM_CLOSE, 0, 0);
-                }
+                State& state = S();
+                if (!state.closeReplyDeadline) return;
+                state.closeReplyDeadline = 0;
+                if (accepted && ::IsWindow(context.Window))
+                    state.closeConfirmed = ::PostMessageW(context.Window, WM_CLOSE, 0, 0) != FALSE;
                 return;
             }
             if (action == L"legacy-key-static")
@@ -2031,11 +2085,8 @@ namespace Bridge
             }
             if (action == L"close")
             {
-                if (document.MemberBool("force", false))
-                {
+                if (::PostMessageW(context.Window, WM_CLOSE, 0, 0) && document.MemberBool("force", false))
                     S().closeConfirmed = true;
-                }
-                ::PostMessageW(context.Window, WM_CLOSE, 0, 0);
                 return;
             }
             if (action == L"drag")
@@ -2303,48 +2354,41 @@ namespace Bridge
                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
-    // 外壳缺失 / WebView2 运行时不可用：说清楚缺什么、去哪儿补，然后退回纯 Win32 界面。
-    void FailClosed(const wchar_t* title, const std::wstring& body)
+    // COM 完成回调里只记下原因，回到窗口消息循环后再关控制器和显示提示。
+    void FailClosed(const wchar_t* reason, const wchar_t* title, const std::wstring& body, HRESULT hr)
     {
         State& state = S();
-        Host::SetLogSink(nullptr);
-        Host::SetNoticeSink(nullptr);
-        if (state.host != nullptr && ::IsWindow(state.host))
+        if (!state.context || !state.fallback.empty()) return;
+        state.fallback = std::wstring(title) + L"\r\n\r\n" + body;
+        EndSubscription();
+        state.handshakeDeadline = 0;
+        ::KillTimer(state.main, kHandshakeTimer);
+        const std::wstring detail = FAILED(hr) ? Host::Format(L" HRESULT=0x%08lX", static_cast<unsigned long>(hr)) : L"";
+        Host::LogLine(Log::Level::Error, std::wstring(L"[desktop] fallback ") + reason + detail + L" " + title);
+        ::PostMessageW(state.main, kFallbackMessage, 0, 0);
+    }
+
+    void OpenFallback(UiContext& context)
+    {
+        State& state = S();
+        if (state.context != &context || state.fallback.empty() || context.InWebViewRequest || context.Closing) return;
+        const auto message = std::move(state.fallback);
+        Detach();
+        ApplyDwmFramelessShadow(context.Window, false);
+        OpenLegacyView(context);
+        Host::ShowError(context.Window, message);
+    }
+
+    void CheckHandshake()
+    {
+        State& state = S();
+        if (!state.context) return;
+        if (state.handshakeDeadline && ::GetTickCount64() >= state.handshakeDeadline)
         {
-            ::DestroyWindow(state.host);
+            FailClosed(L"ready-timeout", L"WebView2 界面启动超时。",
+                       L"15 秒内未收到页面就绪消息，已切换到 Win32 界面。请检查 shell 目录中的界面文件。");
         }
-        state.host = nullptr;
-        state.hostCreated = false;
-        // 参照 Detach 的释放顺序补齐 COM 引用释放；FailClosed 可能被多次触发，
-        // 全部判空、置空后才算释放完，重复调用安全。
-        if (state.webview != nullptr)
-        {
-            state.webview->Release();
-            state.webview = nullptr;
-        }
-        if (state.controller != nullptr)
-        {
-            state.controller->Close();
-            state.controller->Release();
-            state.controller = nullptr;
-        }
-        if (state.environment != nullptr)
-        {
-            state.environment->Release();
-            state.environment = nullptr;
-        }
-        state.ready = false;
-        if (state.main != nullptr && ::IsWindow(state.main))
-        {
-            ApplyDwmFramelessShadow(state.main, false);
-        }
-        if (state.context != nullptr)
-        {
-            LayoutWindow(*state.context);
-            UpdateOverview(*state.context);
-        }
-        Host::ShowError(S().main, std::wstring(title) + L"\r\n\r\n" + body);
-        Host::LogLine(Log::Level::Error, std::wstring(L"[YuaExtract] WebView2 不可用：") + title);
+        if (!state.fallback.empty()) OpenFallback(*state.context);
     }
 
     // ---------- WebView2 回调 ----------
@@ -2363,6 +2407,25 @@ namespace Bridge
         HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Controller* controller) override;
     };
 
+    class ProcessFailedHandler final
+        : public HandlerBase<ICoreWebView2ProcessFailedEventHandler, ProcessFailedHandler>
+    {
+    public:
+        HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args) override
+        {
+            if (sender != S().webview || !args) return S_OK;
+            COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+            if (FAILED(args->get_ProcessFailedKind(&kind))) return S_OK;
+            if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED ||
+                kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
+                kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE)
+            {
+                FailClosed(L"process-failed", L"WebView2 界面已退出或无响应。", L"已切换到 Win32 界面。");
+            }
+            return S_OK;
+        }
+    };
+
     class NavigationHandler final
         : public HandlerBase<ICoreWebView2NavigationStartingEventHandler, NavigationHandler>
     {
@@ -2379,6 +2442,10 @@ namespace Bridge
             {
                 args->put_Cancel(TRUE);
                 Host::LogLine(Log::Level::Warn, L"[YuaExtract] 已阻止导航：" + uri);
+            }
+            else if (S().ready)
+            {
+                BeginHandshake();
             }
             return S_OK;
         }
@@ -2468,10 +2535,10 @@ namespace Bridge
         : public HandlerBase<ICoreWebView2WebMessageReceivedEventHandler, MessageHandler>
     {
     public:
-        HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) override
+        HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args) override
         {
             State& state = S();
-            if (args == nullptr || state.context == nullptr)
+            if (!args || !state.context || !state.fallback.empty() || sender != state.webview)
             {
                 return S_OK;
             }
@@ -2502,6 +2569,12 @@ namespace Bridge
             }
             const std::wstring type = document.MemberText("type");
 
+            if (!state.ready && type != L"ready")
+            {
+                RejectMessage(L"页面尚未握手");
+                return S_OK;
+            }
+
             // 到这一步已经是可信请求：分发到真实后端。异常不允许把 UI 线程带走。
             struct WebViewRequestScope
             {
@@ -2526,25 +2599,25 @@ namespace Bridge
 
     HRESULT STDMETHODCALLTYPE EnvironmentHandler::Invoke(HRESULT result, ICoreWebView2Environment* environment)
     {
-        if (FAILED(result) || environment == nullptr)
+        State& state = S();
+        if (!state.attached || !state.fallback.empty()) return S_OK;
+        if (FAILED(result) || !environment)
         {
-            if (S().hostCreated && ::IsWindow(S().host))
-            {
-                ::DestroyWindow(S().host);
-            }
-            S().host = nullptr;
-            S().hostCreated = false;
-            FailClosed(L"无法初始化 WebView2 运行时。",
-                       L"请确认已安装 Microsoft Edge WebView2 Runtime（x86 版本）。\r\n"
-                       L"安装后重新启动 YuaExtract.exe；在此之前界面会保持原生的 Win32 版本。");
+            FailClosed(L"runtime", L"无法初始化 WebView2 运行时。",
+                       L"请安装 Microsoft Edge WebView2 Runtime 后重新启动 YuaExtract。", result);
             return S_OK;
         }
-        S().environment = environment;
+        state.environment = environment;
         environment->AddRef();
-        const HRESULT created = environment->CreateCoreWebView2Controller(S().host, new ControllerHandler());
+        LPWSTR version = nullptr;
+        if (SUCCEEDED(environment->get_BrowserVersionString(&version)))
+            Host::LogLine(Log::Level::Info, L"[desktop] runtime " + TakeCoString(version));
+        auto* handler = new ControllerHandler();
+        const HRESULT created = environment->CreateCoreWebView2Controller(state.host, handler);
+        handler->Release();
         if (FAILED(created))
         {
-            FailClosed(L"无法创建 WebView2 控制器。", L"详见日志。界面会保持原生的 Win32 版本。");
+            FailClosed(L"controller", L"无法创建 WebView2 控制器。", L"已切换到 Win32 界面。", created);
         }
         return S_OK;
     }
@@ -2552,9 +2625,14 @@ namespace Bridge
     HRESULT STDMETHODCALLTYPE ControllerHandler::Invoke(HRESULT result, ICoreWebView2Controller* controller)
     {
         State& state = S();
+        if (!state.attached || !state.fallback.empty())
+        {
+            if (controller) controller->Close();
+            return S_OK;
+        }
         if (FAILED(result) || controller == nullptr)
         {
-            FailClosed(L"无法创建 WebView2 控制器。", L"详见日志。界面会保持原生的 Win32 版本。");
+            FailClosed(L"controller", L"无法创建 WebView2 控制器。", L"已切换到 Win32 界面。", result);
             return S_OK;
         }
         state.controller = controller;
@@ -2570,13 +2648,13 @@ namespace Bridge
         controller->put_ZoomFactor(1.0);
 
         ICoreWebView2* webview = nullptr;
-        if (FAILED(controller->get_CoreWebView2(&webview)) || webview == nullptr)
+        const HRESULT viewResult = controller->get_CoreWebView2(&webview);
+        if (FAILED(viewResult) || !webview)
         {
-            FailClosed(L"无法取得 WebView2 视图。", L"详见日志。界面会保持原生的 Win32 版本。");
+            FailClosed(L"view", L"无法取得 WebView2 视图。", L"已切换到 Win32 界面。", viewResult);
             return S_OK;
         }
-        state.webview = webview;
-        webview->AddRef();
+        state.webview = webview; // get_CoreWebView2 已交付一个引用。
 
         ICoreWebView2Settings* settings = nullptr;
         if (SUCCEEDED(webview->get_Settings(&settings)) && settings != nullptr)
@@ -2599,14 +2677,28 @@ namespace Bridge
 
         EventRegistrationToken token{};
         ICoreWebView2NavigationStartingEventHandler* navigation = new NavigationHandler();
-        webview->add_NavigationStarting(navigation, &token);
+        const HRESULT navigationResult = webview->add_NavigationStarting(navigation, &token);
         navigation->Release();
+        auto* failure = new ProcessFailedHandler();
+        const HRESULT failureResult = webview->add_ProcessFailed(failure, &token);
+        failure->Release();
+        if (FAILED(navigationResult) || FAILED(failureResult))
+        {
+            FailClosed(L"view-events", L"无法订阅 WebView2 页面事件。", L"已切换到 Win32 界面。",
+                       FAILED(navigationResult) ? navigationResult : failureResult);
+            return S_OK;
+        }
         ICoreWebView2NewWindowRequestedEventHandler* newWindow = new NewWindowHandler();
         webview->add_NewWindowRequested(newWindow, &token);
         newWindow->Release();
         ICoreWebView2WebMessageReceivedEventHandler* messages = new MessageHandler();
-        webview->add_WebMessageReceived(messages, &token);
+        const HRESULT subscribed = webview->add_WebMessageReceived(messages, &token);
         messages->Release();
+        if (FAILED(subscribed))
+        {
+            FailClosed(L"messages", L"无法订阅 WebView2 界面消息。", L"已切换到 Win32 界面。", subscribed);
+            return S_OK;
+        }
         if (!state.resourceFilterAdded)
         {
             webview->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
@@ -2626,27 +2718,26 @@ namespace Bridge
 
         // 虚拟源：https://yua.local/ → <LoaderDir>/shell/
         ICoreWebView2_3* webview3 = nullptr;
-        if (SUCCEEDED(webview->QueryInterface(IID_PPV_ARGS(&webview3))) && webview3 != nullptr)
+        HRESULT mapped = webview->QueryInterface(IID_PPV_ARGS(&webview3));
+        if (SUCCEEDED(mapped))
         {
-            const std::wstring shellDirectory = JoinPath(Host::LoaderDirectory(), L"shell");
-            webview3->SetVirtualHostNameToFolderMapping(
+            const auto shellDirectory = JoinPath(Host::LoaderDirectory(), L"shell");
+            mapped = webview3->SetVirtualHostNameToFolderMapping(
                 kVirtualHost, shellDirectory.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
             webview3->Release();
         }
-
-        state.ready = true;
-        ResizeHostWindow();
-        // 控件已挪到屏幕外（-32000），但它们的 HWND / 可见性 / 文本一个都没动：
-        // 重排一次让偏移生效，再把 WebView2 顶到最前。
-        if (state.context != nullptr)
+        if (FAILED(mapped))
         {
-            LayoutWindow(*state.context);
-            UpdateOverview(*state.context);
+            FailClosed(L"mapping", L"无法映射本地界面目录。", L"请检查 WebView2 Runtime 版本。", mapped);
+            return S_OK;
         }
-        ::SetWindowPos(state.host, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-
+        ResizeHostWindow();
         const std::wstring url = std::wstring(kOriginPrefix) + L"index.html";
-        webview->Navigate(url.c_str());
+        const HRESULT navigated = webview->Navigate(url.c_str());
+        if (FAILED(navigated))
+        {
+            FailClosed(L"navigation", L"无法打开本地界面。", L"请检查 shell 目录中的界面文件。", navigated);
+        }
         return S_OK;
     }
 
@@ -2659,16 +2750,6 @@ namespace Bridge
         {
             return;
         }
-        if (state.forcedLegacy)
-        {
-            Host::LogLine(Log::Level::Info, L"[YuaExtract] 已按 --legacy-win32 / YUA_LEGACY_WIN32=1 使用纯 Win32 界面");
-            return;
-        }
-        if (!state.lockReady)
-        {
-            ::InitializeCriticalSection(&state.lock);
-            state.lockReady = true;
-        }
         state.main = context.Window;
         state.context = &context;
 
@@ -2677,7 +2758,7 @@ namespace Bridge
         if (::GetFileAttributesW(indexPath.c_str()) == INVALID_FILE_ATTRIBUTES)
         {
             // fail-closed：缺外壳就明确报错并留在 Win32 界面，绝不假装成功。
-            FailClosed(L"缺少 shell 界面资源。",
+            FailClosed(L"missing-shell", L"缺少 shell 界面资源。",
                        L"找不到：\r\n" + indexPath +
                            L"\r\n\r\n请确认发布结构为：YuaExtract.exe + shell\\（index.html / assets / brand）。\r\n"
                            L"在此之前界面会保持原生的 Win32 版本。");
@@ -2685,16 +2766,16 @@ namespace Bridge
         }
 
         const HRESULT com = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        if (FAILED(com) && com != RPC_E_CHANGED_MODE)
+        if (FAILED(com))
         {
-            FailClosed(L"无法初始化 COM（STA）。", L"界面会保持原生的 Win32 版本。");
+            FailClosed(L"com", L"无法初始化 COM（STA）。", L"已切换到 Win32 界面。", com);
             return;
         }
         state.comInitialized = SUCCEEDED(com);
 
         if (!EnsureHostClass())
         {
-            FailClosed(L"无法注册 WebView2 宿主窗口类。", L"界面会保持原生的 Win32 版本。");
+            FailClosed(L"window-class", L"无法注册 WebView2 宿主窗口类。", L"界面会保持原生的 Win32 版本。");
             return;
         }
 
@@ -2705,7 +2786,7 @@ namespace Bridge
                                        ::GetModuleHandleW(nullptr), nullptr);
         if (state.host == nullptr)
         {
-            FailClosed(L"无法创建 WebView2 宿主窗口。", L"界面会保持原生的 Win32 版本。");
+            FailClosed(L"host-window", L"无法创建 WebView2 宿主窗口。", L"界面会保持原生的 Win32 版本。");
             return;
         }
 
@@ -2717,21 +2798,14 @@ namespace Bridge
         ResizeHostWindow();
 
         const std::wstring userData = JoinPath(Host::LogDirectory(), L"WebView2Data");
-        const HRESULT created = ::CreateCoreWebView2EnvironmentWithOptions(
-            nullptr, userData.c_str(), nullptr, new EnvironmentHandler());
+        BeginHandshake();
+        auto* handler = new EnvironmentHandler();
+        const HRESULT created = ::CreateCoreWebView2EnvironmentWithOptions(nullptr, userData.c_str(), nullptr, handler);
+        handler->Release();
         if (FAILED(created))
         {
-            if (::IsWindow(state.host))
-            {
-                ::DestroyWindow(state.host);
-            }
-            state.host = nullptr;
-            state.hostCreated = false;
-            Host::SetLogSink(nullptr);
-        Host::SetNoticeSink(nullptr);
-            FailClosed(L"无法初始化 WebView2 运行时。",
-                       L"请确认已安装 Microsoft Edge WebView2 Runtime（x86 版本）。\r\n"
-                       L"在此之前界面会保持原生的 Win32 版本。");
+            FailClosed(L"runtime", L"无法初始化 WebView2 运行时。",
+                       L"请安装 Microsoft Edge WebView2 Runtime 后重新启动 YuaExtract。", created);
         }
     }
 
@@ -2744,10 +2818,14 @@ namespace Bridge
     void Detach()
     {
         State& state = S();
-        TryStopOnlineWork();
+        state.attached = false;
+        state.context = nullptr;
+        state.handshakeDeadline = 0;
+        if (state.main) ::KillTimer(state.main, kHandshakeTimer);
+        // 回退到 Win32 时任务仍归主窗口所有。关闭窗口由 TryStopJobForClose 负责取消。
+        EndSubscription();
         Host::SetLogSink(nullptr);
         Host::SetNoticeSink(nullptr);
-        state.ready = false;
         if (state.webview != nullptr)
         {
             state.webview->Release();
@@ -2770,26 +2848,15 @@ namespace Bridge
         }
         state.host = nullptr;
         state.hostCreated = false;
-        state.attached = false;
         if (state.comInitialized)
         {
             ::CoUninitialize();
             state.comInitialized = false;
         }
-        if (state.lockReady)
-        {
-            ::DeleteCriticalSection(&state.lock);
-            state.lockReady = false;
-        }
-        state.context = nullptr;
+        state.fallback.clear();
+        state.resourceFilterAdded = false;
         state.main = nullptr;
         state.lastWorkspace.clear();
         state.lastLibrary.clear();
-    }
-
-    // 强制纯 Win32 模式：命令行 --legacy-win32 或环境变量 YUA_LEGACY_WIN32=1。
-    void SetForcedLegacy(bool enabled)
-    {
-        S().forcedLegacy = enabled;
     }
 }

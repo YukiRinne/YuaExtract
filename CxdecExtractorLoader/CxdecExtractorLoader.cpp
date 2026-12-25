@@ -5,6 +5,7 @@
 #include <ShObjIdl.h>
 #include <ShlObj.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cwctype>
 #include <string>
@@ -24,6 +25,7 @@
 #include "TryExport.h"
 #include "YuaExtractHost.h"
 #include "YuaExtractMainWindow.h"
+#include "DesktopSettings.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(linker, "/MERGE:\".detourd=.data\"")
@@ -50,8 +52,8 @@ static bool g_LegacyDialogOwnsApp = false;
 // 原版功能窗口句柄。主界面按需打开 / 复用，RunLegacyAction 也用它当命令目标。
 static HWND g_LegacyWindow = nullptr;
 // WebView2 桥的日志镜像。默认空 = 只写文件，行为与以前完全一致。
-static Yua::Host::LogSink g_LogSink = nullptr;
-static Yua::Host::NoticeSink g_NoticeSink = nullptr;
+static std::atomic<Yua::Host::LogSink> g_LogSink{nullptr};
+static std::atomic<Yua::Host::NoticeSink> g_NoticeSink{nullptr};
 
 namespace
 {
@@ -3096,10 +3098,10 @@ namespace Host
     void LogLine(Log::Level level, const std::wstring& text)
     {
         LoaderLogLevel(level, text.c_str());
-        if (g_LogSink != nullptr)
+        if (const auto sink = g_LogSink.load())
         {
             // 镜像给界面（WebView2 桥）。可能来自 worker 线程，接收方自行保证线程安全。
-            g_LogSink(level, text);
+            sink(level, text);
         }
     }
 
@@ -3134,9 +3136,9 @@ namespace Host
 
     void ShowInfo(HWND owner, const std::wstring& text)
     {
-        if (g_NoticeSink != nullptr)
+        if (const auto sink = g_NoticeSink.load())
         {
-            g_NoticeSink(false, text.c_str());
+            sink(false, text.c_str());
             return;
         }
         ::MessageBoxW(owner, text.c_str(), kProductName, MB_OK | MB_ICONINFORMATION);
@@ -3144,9 +3146,9 @@ namespace Host
 
     void ShowError(HWND owner, const std::wstring& text)
     {
-        if (g_NoticeSink != nullptr)
+        if (const auto sink = g_NoticeSink.load())
         {
-            g_NoticeSink(true, text.c_str());
+            sink(true, text.c_str());
             return;
         }
         ::MessageBoxW(owner, text.c_str(), kProductName, MB_OK | MB_ICONERROR);
@@ -3180,6 +3182,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 {
     UNREFERENCED_PARAMETER(hPrevInstance);
     UNREFERENCED_PARAMETER(nShowCmd);
+    UNREFERENCED_PARAMETER(lpCmdLine);
 
     INITCOMMONCONTROLSEX commonControls{ sizeof(commonControls), ICC_PROGRESS_CLASS };
     ::InitCommonControlsEx(&commonControls);
@@ -3189,34 +3192,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     std::wstring krkrExeFullPath;
     std::wstring krkrExeDirectory;
 
+    const auto startup = Yua::DesktopSettings::ParseStartup(::GetCommandLineW());
+    if (!startup.target.empty())
     {
-        int argc = 0;
-        LPWSTR* argv = ::CommandLineToArgvW(lpCmdLine, &argc);
-        if (argc)
+        const auto candidate = Path::GetFullPath(startup.target);
+        const DWORD attributes = ::GetFileAttributesW(candidate.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            _wcsicmp(Path::GetExtension(candidate).c_str(), L".exe") == 0 &&
+            _wcsicmp(candidate.c_str(), loaderFullPath.c_str()) != 0)
         {
-            // 只关心第一个参数；空命令行时 CommandLineToArgvW 会返回自身路径，
-            // 那种情况必须当成没有参数，否则会往 loader 自己进程里注入。
-            std::wstring candidate = argv[0];
-
-            // 工具自身路径里带空格时（例如本仓库所在的 "E:\Harness&Agent Project\..."），
-            // 没加引号的命令行会被拆成好几段，argv[0] 只剩前半截
-            // （实测拿到 "E:\Harness&Agent"）。上游只是拿它跟自身路径比一比，
-            // 比不过就当游戏 exe 收下，于是界面上会显示一个根本不存在的目标。
-            //
-            // 这里加一道硬校验：**必须是一个真实存在的 .exe** 才认。
-            const DWORD attributes = candidate.empty() ? INVALID_FILE_ATTRIBUTES
-                                                       : ::GetFileAttributesW(candidate.c_str());
-            const bool looksLikeGameExe =
-                attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
-                _wcsicmp(Path::GetExtension(candidate).c_str(), L".exe") == 0;
-
-            if (looksLikeGameExe && _wcsicmp(candidate.c_str(), loaderFullPath.c_str()) != 0)
-            {
-                krkrExeFullPath = candidate;
-                krkrExeDirectory = Path::GetDirectoryName(krkrExeFullPath);
-            }
+            krkrExeFullPath = candidate;
+            krkrExeDirectory = Path::GetDirectoryName(candidate);
         }
-        ::LocalFree(argv);
     }
 
     g_LoaderFullPath = loaderFullPath;
@@ -3250,5 +3237,5 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
     // 带壳游戏的脱壳处理不在启动时做了：那时可能还没有目标。
     // 选定目标后由 Yua::Host::PrepareTargetExe 触发（见 YuaExtractMainWindow.cpp 的 ApplyTarget）。
-    return Yua::RunMainWindow(hInstance, krkrExeFullPath);
+    return Yua::RunMainWindow(hInstance, krkrExeFullPath, startup.legacyWin32);
 }

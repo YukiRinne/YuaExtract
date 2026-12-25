@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "DesktopSettings.h"
 #include "ExtensionSet.h"
 
 namespace Yua
@@ -55,13 +56,6 @@ namespace Online
 
     // ---------------- 有序下载源（镜像自动回退） ----------------
 
-    struct DownloadSource
-    {
-        std::wstring name;
-        std::wstring prefix; // 空串 = 直连 GitHub 官方；非空 = https://.../ 加速前缀
-        bool enabled = true;
-    };
-
     struct DownloadCandidate
     {
         std::wstring name;
@@ -81,6 +75,7 @@ namespace Online
     std::wstring DefaultRepositoryBase();                 // 常量
     // 解析顺序：环境变量 YUAEXT_ENDPOINT → ini 的 [online] base= → 常量。
     // ini 位置：优先 <工具目录>\YuaExtract.ini；工具目录不可写时用 %LOCALAPPDATA%\YuaExtract\YuaExtract.ini。
+    std::wstring ConfiguredRepositoryBase(); // 配置原文供编辑框显示，保留未通过规范化的输入。
     std::wstring ResolveRepositoryBase();
     bool SetRepositoryBase(const std::wstring& base, std::wstring& error); // 回写 ini
     std::wstring ConfigFilePath(); // 实际会用的 ini 路径（弹窗要显示它）

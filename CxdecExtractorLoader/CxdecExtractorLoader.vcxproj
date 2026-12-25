@@ -206,6 +206,7 @@
     <ClCompile Include="YuaExtractWorkspace.cpp" />
     <ClCompile Include="DesktopWorkspace.cpp" />
     <ClCompile Include="DesktopJob.cpp" />
+    <ClCompile Include="DesktopSettings.cpp" />
     <ClCompile Include="WorkspaceProbeService.cpp" />
     <ClCompile Include="YuaExtractMainWindow.cpp" />
     <ClCompile Include="YuaRestoreWindow.cpp" />
@@ -245,6 +246,7 @@
     <ClInclude Include="YuaExtractWorkspace.h" />
     <ClInclude Include="DesktopWorkspace.h" />
     <ClInclude Include="DesktopJob.h" />
+    <ClInclude Include="DesktopSettings.h" />
     <ClInclude Include="DesktopProtocol.h" />
     <ClInclude Include="WorkspaceProbeService.h" />
     <ClInclude Include="YuaExtractHost.h" />

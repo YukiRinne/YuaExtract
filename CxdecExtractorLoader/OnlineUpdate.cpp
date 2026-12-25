@@ -93,12 +93,6 @@ namespace Online
             return directory + L'\\' + name;
         }
 
-        std::wstring ParentDirectory(const std::wstring& path)
-        {
-            const size_t separator = path.find_last_of(L"\\/");
-            return separator == std::wstring::npos ? std::wstring() : path.substr(0, separator);
-        }
-
         bool DirectoryExists(const std::wstring& path)
         {
             if (path.empty())
@@ -271,36 +265,6 @@ namespace Online
             return true;
         }
 
-        bool WriteAllBytes(const std::wstring& path, const void* data, size_t size, DWORD& error)
-        {
-            error = 0;
-            HANDLE file = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (file == INVALID_HANDLE_VALUE)
-            {
-                error = ::GetLastError();
-                return false;
-            }
-
-            const unsigned char* bytes = static_cast<const unsigned char*>(data);
-            size_t offset = 0u;
-            while (offset < size)
-            {
-                const DWORD chunk = static_cast<DWORD>(
-                    (size - offset) > 0x10000000u ? 0x10000000u : (size - offset));
-                DWORD written = 0u;
-                if (!::WriteFile(file, bytes + offset, chunk, &written, nullptr))
-                {
-                    error = ::GetLastError();
-                    ::CloseHandle(file);
-                    return false;
-                }
-                offset += written;
-            }
-            ::CloseHandle(file);
-            return true;
-        }
-
         std::string WideToUtf8(const std::wstring& text)
         {
             if (text.empty())
@@ -397,36 +361,6 @@ namespace Online
             return !left.empty() && !right.empty() && _wcsicmp(left.c_str(), right.c_str()) == 0;
         }
 
-        // 切行（\r\n 与 \n 都认），**保留空行**：ini 整份重写时要把用户写的空行也带回去。
-        std::vector<std::wstring> SplitLines(const std::wstring& text)
-        {
-            std::vector<std::wstring> lines;
-            size_t start = 0u;
-            while (start <= text.size())
-            {
-                size_t end = text.find_first_of(L"\r\n", start);
-                if (end == std::wstring::npos)
-                {
-                    end = text.size();
-                }
-                lines.push_back(text.substr(start, end - start));
-                if (end == text.size())
-                {
-                    break;
-                }
-                start = end;
-                while (start < text.size() && (text[start] == L'\r' || text[start] == L'\n'))
-                {
-                    ++start;
-                }
-                if (start == text.size())
-                {
-                    break;   // 结尾那个换行不算多出一行
-                }
-            }
-            return lines;
-        }
-
         // =====================================================================
         // 2) 工具目录（ini 与 staging 落点都从它算）
         // =====================================================================
@@ -436,287 +370,6 @@ namespace Online
         std::wstring ToolDirectory()
         {
             return Host::LoaderDirectory();
-        }
-
-        // 探针式判可写：目录属性位判不出 ACL（Program Files 下的目录属性不带只读，
-        // 但普通用户就是写不进去），所以只能真建一个文件试试。
-        bool DirectoryWritable(const std::wstring& directory)
-        {
-            if (directory.empty())
-            {
-                return false;
-            }
-            const std::wstring probe = CombinePath(
-                directory, L".yuaext_probe_" + FormatUInt(::GetCurrentProcessId()) + L".tmp");
-            HANDLE file = ::CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                        FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_HIDDEN, nullptr);
-            if (file == INVALID_HANDLE_VALUE)
-            {
-                return false;
-            }
-            ::CloseHandle(file);
-            ::DeleteFileW(probe.c_str());
-            return true;
-        }
-
-        // 已经有了的 ini 就试开它；没有就在目录里放一个探针文件。
-        bool CanWriteConfig(const std::wstring& path)
-        {
-            if (FileExists(path))
-            {
-                HANDLE file = ::CreateFileW(path.c_str(), GENERIC_WRITE,
-                                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (file == INVALID_HANDLE_VALUE)
-                {
-                    return false;
-                }
-                ::CloseHandle(file);
-                return true;
-            }
-            return DirectoryWritable(ParentDirectory(path));
-        }
-
-        // =====================================================================
-        // 3) ini 的 [online] base=
-        // =====================================================================
-
-        // ini 是我们自己按 UTF-8（带 BOM）写的，用户也可能拿记事本另存成别的编码。
-        // 只认这几种，其余按 UTF-8 解（与工程里其它读文本的地方同口径）。
-        std::wstring DecodeIniText(const std::vector<unsigned char>& bytes)
-        {
-            if (bytes.size() >= 2u && bytes[0] == 0xFFu && bytes[1] == 0xFEu)
-            {
-                std::wstring out;
-                out.reserve(bytes.size() / 2u);
-                for (size_t i = 2u; i + 1u < bytes.size(); i += 2u)
-                {
-                    out.push_back(static_cast<wchar_t>(static_cast<unsigned int>(bytes[i])
-                                                       | (static_cast<unsigned int>(bytes[i + 1u]) << 8)));
-                }
-                return out;
-            }
-            if (bytes.size() >= 2u && bytes[0] == 0xFEu && bytes[1] == 0xFFu)
-            {
-                std::wstring out;
-                out.reserve(bytes.size() / 2u);
-                for (size_t i = 2u; i + 1u < bytes.size(); i += 2u)
-                {
-                    out.push_back(static_cast<wchar_t>(
-                        (static_cast<unsigned int>(bytes[i]) << 8) | bytes[i + 1u]));
-                }
-                return out;
-            }
-            size_t offset = 0u;
-            if (bytes.size() >= 3u && bytes[0] == 0xEFu && bytes[1] == 0xBBu && bytes[2] == 0xBFu)
-            {
-                offset = 3u;
-            }
-            return Utf8ToWide(reinterpret_cast<const char*>(bytes.data() + offset),
-                              bytes.size() - offset);
-        }
-
-        // 只在 [online] 段里找第一处 `base=`。段名与键名大小写不敏感（ini 的老规矩）。
-        bool ReadIniBase(const std::wstring& path, std::wstring& value)
-        {
-            value.clear();
-            if (path.empty() || !FileExists(path))
-            {
-                return false;   // 没有 ini = 这一级没命中，不算错误
-            }
-            std::vector<unsigned char> bytes;
-            DWORD readError = 0;
-            if (!ReadAllBytes(path, bytes, readError))
-            {
-                return false;
-            }
-
-            bool inOnline = false;
-            for (const std::wstring& raw : SplitLines(DecodeIniText(bytes)))
-            {
-                const std::wstring line = TrimSpaces(raw);
-                if (line.empty() || line.front() == L';' || line.front() == L'#')
-                {
-                    continue;
-                }
-                if (line.size() >= 2u && line.front() == L'[' && line.back() == L']')
-                {
-                    inOnline = (ToLowerString(line) == L"[online]");
-                    continue;
-                }
-                if (!inOnline)
-                {
-                    continue;
-                }
-                const size_t equals = line.find(L'=');
-                if (equals == std::wstring::npos)
-                {
-                    continue;
-                }
-                if (ToLowerString(TrimSpaces(line.substr(0u, equals))) != L"base")
-                {
-                    continue;
-                }
-                const std::wstring parsed = TrimSpaces(line.substr(equals + 1u));
-                if (!parsed.empty())
-                {
-                    value = parsed;
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        // 只改 [online] 段的 base=：别的段、注释、空行原样留着 —— 用户手写的 ini 不该被我们
-        // 顺手抹掉。段不存在就追加，段在但没有 base= 就在段尾补一行。
-        std::vector<std::wstring> ReplaceIniBase(const std::vector<std::wstring>& lines,
-                                                 const std::wstring& value)
-        {
-            const std::wstring baseLine = L"base=" + value;
-            std::vector<std::wstring> out;
-            out.reserve(lines.size() + 3u);
-
-            bool inOnline = false;
-            bool sawOnline = false;
-            bool wrote = false;
-            for (const std::wstring& raw : lines)
-            {
-                const std::wstring line = TrimSpaces(raw);
-                if (line.size() >= 2u && line.front() == L'[' && line.back() == L']')
-                {
-                    if (inOnline && !wrote)
-                    {
-                        out.push_back(baseLine);   // 段尾补一行
-                        wrote = true;
-                    }
-                    inOnline = (ToLowerString(line) == L"[online]");
-                    sawOnline = sawOnline || inOnline;
-                    out.push_back(raw);
-                    continue;
-                }
-                if (inOnline && !wrote)
-                {
-                    const size_t equals = line.find(L'=');
-                    if (equals != std::wstring::npos
-                        && ToLowerString(TrimSpaces(line.substr(0u, equals))) == L"base")
-                    {
-                        out.push_back(baseLine);
-                        wrote = true;
-                        continue;
-                    }
-                }
-                out.push_back(raw);
-            }
-            if (inOnline && !wrote)
-            {
-                out.push_back(baseLine);
-                wrote = true;
-            }
-            if (!sawOnline)
-            {
-                while (!out.empty() && TrimSpaces(out.back()).empty())
-                {
-                    out.pop_back();   // 空文件就别留一串空行在前面
-                }
-                if (!out.empty())
-                {
-                    out.push_back(std::wstring());
-                }
-                out.push_back(L"[online]");
-                out.push_back(baseLine);
-            }
-            return out;
-        }
-
-        bool IsSourceIniKey(const std::wstring& trimmedLine)
-        {
-            const size_t equals = trimmedLine.find(L'=');
-            if (equals == std::wstring::npos)
-            {
-                return false;
-            }
-            const std::wstring key = ToLowerString(TrimSpaces(trimmedLine.substr(0u, equals)));
-            if (key == L"source_count")
-            {
-                return true;
-            }
-            if (key.compare(0u, 7u, L"source_") != 0)
-            {
-                return false;
-            }
-            size_t pos = 7u;
-            bool digits = false;
-            while (pos < key.size() && key[pos] >= L'0' && key[pos] <= L'9')
-            {
-                digits = true;
-                ++pos;
-            }
-            if (!digits || pos >= key.size() || key[pos] != L'_')
-            {
-                return false;
-            }
-            const std::wstring field = key.substr(pos + 1u);
-            return field == L"name" || field == L"prefix" || field == L"enabled";
-        }
-
-        std::vector<std::wstring> ReplaceIniOnlineSources(const std::vector<std::wstring>& lines,
-                                                          const std::vector<DownloadSource>& sources)
-        {
-            std::vector<std::wstring> sourceLines;
-            sourceLines.push_back(L"source_count=" + FormatUInt(sources.size()));
-            for (size_t i = 0u; i < sources.size(); ++i)
-            {
-                const std::wstring idx = L"source_" + FormatUInt(i) + L"_";
-                sourceLines.push_back(idx + L"name=" + sources[i].name);
-                sourceLines.push_back(idx + L"prefix=" + sources[i].prefix);
-                sourceLines.push_back(idx + L"enabled=" + (sources[i].enabled ? L"1" : L"0"));
-            }
-
-            std::vector<std::wstring> out;
-            out.reserve(lines.size() + sourceLines.size() + 3u);
-            bool inOnline = false;
-            bool sawOnline = false;
-            bool wrote = false;
-            for (const std::wstring& raw : lines)
-            {
-                const std::wstring line = TrimSpaces(raw);
-                if (line.size() >= 2u && line.front() == L'[' && line.back() == L']')
-                {
-                    if (inOnline && !wrote)
-                    {
-                        out.insert(out.end(), sourceLines.begin(), sourceLines.end());
-                        wrote = true;
-                    }
-                    inOnline = (ToLowerString(line) == L"[online]");
-                    sawOnline = sawOnline || inOnline;
-                    out.push_back(raw);
-                    continue;
-                }
-                if (inOnline && IsSourceIniKey(line))
-                {
-                    continue; // 移除旧 source_* 键，保持其余配置（如 base=）不变
-                }
-                out.push_back(raw);
-            }
-            if (inOnline && !wrote)
-            {
-                out.insert(out.end(), sourceLines.begin(), sourceLines.end());
-                wrote = true;
-            }
-            if (!sawOnline)
-            {
-                while (!out.empty() && TrimSpaces(out.back()).empty())
-                {
-                    out.pop_back();
-                }
-                if (!out.empty())
-                {
-                    out.push_back(std::wstring());
-                }
-                out.push_back(L"[online]");
-                out.insert(out.end(), sourceLines.begin(), sourceLines.end());
-            }
-            return out;
         }
 
         // =====================================================================
@@ -995,10 +648,11 @@ namespace Online
                 return configured;
             }
 
-            std::wstring fromIni;
-            if (ReadIniBase(ConfigFilePath(), fromIni) && !fromIni.empty())
+            DesktopSettings::OnlinePreferences prefs;
+            std::wstring error;
+            if (DesktopSettings::ReadOnline(ConfigFilePath(), prefs, error) && !prefs.base.empty())
             {
-                configured.raw = fromIni;
+                configured.raw = std::move(prefs.base);
                 configured.origin = BaseOrigin::Ini;
                 return configured;
             }
@@ -2275,41 +1929,6 @@ namespace Online
             parser.SkipSpace();
             return parser.Pos == clean.size();
         }
-
-        bool WriteIniLinesUtf8Bom(const std::wstring& path, const std::vector<std::wstring>& lines,
-                                  std::wstring& error)
-        {
-            std::wstring rebuilt;
-            for (const std::wstring& line : lines)
-            {
-                rebuilt += line;
-                rebuilt += L"\r\n";
-            }
-
-            DWORD createError = 0u;
-            const std::wstring directory = ParentDirectory(path);
-            if (!directory.empty() && !EnsureDirectoryTree(directory, createError))
-            {
-                error = L"建不出配置目录：" + directory + L"（Win32 错误码 " + FormatUInt(createError)
-                      + L"）";
-                return false;
-            }
-
-            const std::string utf8 = WideToUtf8(rebuilt);
-            std::vector<unsigned char> bytes;
-            bytes.reserve(utf8.size() + 3u);
-            bytes.push_back(0xEFu);
-            bytes.push_back(0xBBu);
-            bytes.push_back(0xBFu);
-            bytes.insert(bytes.end(), utf8.begin(), utf8.end());
-
-            if (!WriteAllBytes(path, bytes.data(), bytes.size(), createError))
-            {
-                error = L"写配置文件失败：" + path + L"（Win32 错误码 " + FormatUInt(createError) + L"）";
-                return false;
-            }
-            return true;
-        }
     }
 
     // =====================================================================
@@ -2403,106 +2022,14 @@ namespace Online
 
     std::vector<DownloadSource> LoadDownloadSources()
     {
-        const std::wstring path = ConfigFilePath();
-        if (path.empty() || !FileExists(path))
+        DesktopSettings::OnlinePreferences prefs;
+        std::wstring error;
+        if (!DesktopSettings::ReadOnline(ConfigFilePath(), prefs, error)
+            || !ValidateDownloadSources(prefs.sources, error))
         {
             return DefaultDownloadSources();
         }
-        std::vector<unsigned char> bytes;
-        DWORD readError = 0u;
-        if (!ReadAllBytes(path, bytes, readError))
-        {
-            return DefaultDownloadSources();
-        }
-
-        unsigned long long count = 0ull;
-        bool hasCount = false;
-        std::vector<std::wstring> names;
-        std::vector<std::wstring> prefixes;
-        std::vector<bool> enableds;
-        std::vector<std::wstring> keys;
-        std::vector<std::wstring> vals;
-
-        bool inOnline = false;
-        for (const std::wstring& raw : SplitLines(DecodeIniText(bytes)))
-        {
-            const std::wstring line = TrimSpaces(raw);
-            if (line.empty() || line.front() == L';' || line.front() == L'#')
-            {
-                continue;
-            }
-            if (line.size() >= 2u && line.front() == L'[' && line.back() == L']')
-            {
-                inOnline = (ToLowerString(line) == L"[online]");
-                continue;
-            }
-            if (!inOnline)
-            {
-                continue;
-            }
-            const size_t equals = line.find(L'=');
-            if (equals == std::wstring::npos)
-            {
-                continue;
-            }
-            const std::wstring key = ToLowerString(TrimSpaces(line.substr(0u, equals)));
-            const std::wstring val = TrimSpaces(line.substr(equals + 1u));
-            if (key == L"source_count")
-            {
-                if (ParseUInt(val, count) && count > 0ull && count <= 16ull)
-                {
-                    hasCount = true;
-                }
-                continue;
-            }
-            if (key.compare(0u, 7u, L"source_") == 0)
-            {
-                keys.push_back(key);
-                vals.push_back(val);
-            }
-        }
-
-        if (!hasCount)
-        {
-            return DefaultDownloadSources();
-        }
-
-        std::vector<DownloadSource> loaded(static_cast<size_t>(count));
-        for (size_t i = 0u; i < keys.size(); ++i)
-        {
-            const std::wstring& k = keys[i];
-            const size_t sep = k.find(L'_', 7u);
-            if (sep == std::wstring::npos)
-            {
-                continue;
-            }
-            unsigned long long idx = 0ull;
-            if (!ParseUInt(k.substr(7u, sep - 7u), idx) || idx >= count)
-            {
-                continue;
-            }
-            const std::wstring field = k.substr(sep + 1u);
-            DownloadSource& slot = loaded[static_cast<size_t>(idx)];
-            if (field == L"name")
-            {
-                slot.name = vals[i];
-            }
-            else if (field == L"prefix")
-            {
-                slot.prefix = vals[i];
-            }
-            else if (field == L"enabled")
-            {
-                slot.enabled = (vals[i] != L"0" && ToLowerString(vals[i]) != L"false");
-            }
-        }
-
-        std::wstring validationError;
-        if (!ValidateDownloadSources(loaded, validationError))
-        {
-            return DefaultDownloadSources();
-        }
-        return loaded;
+        return std::move(prefs.sources);
     }
 
     bool SaveDownloadSources(const std::vector<DownloadSource>& sources, std::wstring& error)
@@ -2527,25 +2054,7 @@ namespace Online
             return false;
         }
 
-        const std::wstring path = ConfigFilePath();
-        if (path.empty())
-        {
-            error = L"找不到可写的配置文件位置：工具目录与 %LOCALAPPDATA% 都写不了。";
-            return false;
-        }
-
-        std::wstring text;
-        if (FileExists(path))
-        {
-            std::vector<unsigned char> bytes;
-            DWORD readError = 0u;
-            if (ReadAllBytes(path, bytes, readError))
-            {
-                text = DecodeIniText(bytes);
-            }
-        }
-        const std::vector<std::wstring> lines = ReplaceIniOnlineSources(SplitLines(text), normalized);
-        return WriteIniLinesUtf8Bom(path, lines, error);
+        return DesktopSettings::SaveSources(ConfigFilePath(), normalized, error);
     }
 
     std::vector<DownloadCandidate> BuildDownloadCandidates(const std::wstring& url,
@@ -2630,30 +2139,14 @@ namespace Online
 
     std::wstring ConfigFilePath()
     {
-        // 优先 <工具目录>\YuaExtract.ini（跟工具放一起，用户一眼看得见、能直接改，绿色化也方便）；
-        // 工具目录不可写（装在 Program Files）时用 %LOCALAPPDATA%\YuaExtract\YuaExtract.ini。
-        //
-        // 结果缓存一份：判可写要真去建探针文件，而弹窗每次刷新都会问这个路径。
-        // 运行期内工具目录的权限不会变，缓存是安全的。
-        static const std::wstring cached = []
-        {
-            const std::wstring toolDirectory = ToolDirectory();
-            if (!toolDirectory.empty())
-            {
-                const std::wstring primary = CombinePath(toolDirectory, L"YuaExtract.ini");
-                if (CanWriteConfig(primary))
-                {
-                    return primary;
-                }
-            }
-            const std::wstring localAppData = EnvironmentValue(L"LOCALAPPDATA");
-            if (!localAppData.empty())
-            {
-                return CombinePath(CombinePath(localAppData, L"YuaExtract"), L"YuaExtract.ini");
-            }
-            return std::wstring();
-        }();
-        return cached;
+        // 目录可写性探测只在首次调用执行，整个会话使用同一个配置文件。
+        static const std::wstring path = DesktopSettings::ResolvePath(ToolDirectory(), EnvironmentValue(L"LOCALAPPDATA"));
+        return path;
+    }
+
+    std::wstring ConfiguredRepositoryBase()
+    {
+        return ReadConfiguredBase().raw;
     }
 
     std::wstring ResolveRepositoryBase()
@@ -2702,28 +2195,7 @@ namespace Online
             }
         }
 
-        const std::wstring path = ConfigFilePath();
-        if (path.empty())
-        {
-            error = L"找不到可写的配置文件位置：工具目录与 %LOCALAPPDATA% 都写不了。";
-            return false;
-        }
-
-        // 读回来 -> 只改那一行 -> 整份写回：用户在 ini 里手写的别的东西（别的段、注释）
-        // 一个字节都不该被我们抹掉。行尾统一成 CRLF（这个文件只有我们和记事本在看）。
-        std::wstring text;
-        if (FileExists(path))
-        {
-            std::vector<unsigned char> bytes;
-            DWORD readError = 0;
-            if (ReadAllBytes(path, bytes, readError))
-            {
-                text = DecodeIniText(bytes);
-            }
-        }
-
-        std::vector<std::wstring> lines = ReplaceIniBase(SplitLines(text), normalized);
-        return WriteIniLinesUtf8Bom(path, lines, error);
+        return DesktopSettings::SaveBase(ConfigFilePath(), normalized, error);
     }
 
     std::wstring IndexUrl(const std::wstring& base)

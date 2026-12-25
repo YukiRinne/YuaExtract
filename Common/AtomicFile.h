@@ -34,6 +34,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -215,9 +216,13 @@ namespace Common
             return true;
         }
 
+        // 需兼容旧长路径的调用方可以提供等价的同目录短文件名生成器。
+        using SiblingPathFactory = decltype(&UniqueSiblingPath);
+
         // 写一个唯一的同目录临时文件。成功时 out.target/temp/targetExisted 有效。
         inline bool StageBytes(const std::wstring& targetPath, const void* data, size_t size,
-                               StagedFile& out, std::wstring& error)
+                               StagedFile& out, std::wstring& error,
+                               SiblingPathFactory siblingPath = UniqueSiblingPath)
         {
             error.clear();
             out = StagedFile();
@@ -244,7 +249,7 @@ namespace Common
             // 因分配失败而留下"半状态"的机会。
             if (out.targetExisted)
             {
-                out.backup = UniqueSiblingPath(normalized, L"yua-bak");
+                out.backup = siblingPath(normalized, L"yua-bak");
                 if (out.backup.empty())
                 {
                     error = L"生成唯一备份文件名失败：" + normalized;
@@ -252,7 +257,7 @@ namespace Common
                     return false;
                 }
             }
-            out.temp = UniqueSiblingPath(normalized, L"yua-tmp");
+            out.temp = siblingPath(normalized, L"yua-tmp");
             if (out.temp.empty())
             {
                 error = L"生成唯一临时文件名失败：" + normalized;
@@ -658,13 +663,19 @@ namespace Common
             staged.temp.clear();
         }
 
+        struct WriteOptions
+        {
+            SiblingPathFactory siblingPath = UniqueSiblingPath;
+            std::function<bool()> beforeCommit; // 暂存后复核原文件，失败时由调用方填写 error。
+        };
+
         // 单文件便捷入口：Stage -> Commit -> Finalize。
         //   · Commit 抛异常（测试 seam 或 bad_alloc）：catch 尽力 Rollback；恢复报告写回 error；
         //   · Commit 返回 false：Rollback 的恢复报告**不能丢**，失败时保留 backup 路径；
         //   · 已成功提交后 Finalize 失败：数据已安全写入，返回 true 并在 error 里带清理提示；
         //   · 任何异常都不会穿出本函数，也不会留下无人管理的 temp / backup。
         inline bool WriteFileAtomic(const std::wstring& targetPath, const void* data, size_t size,
-                                    std::wstring& error)
+                                    std::wstring& error, const WriteOptions& options = {})
         {
             error.clear();
             StagedFile staged;
@@ -699,10 +710,11 @@ namespace Common
             bool committed = false;
             try
             {
-                if (!StageBytes(targetPath, data, size, staged, error))
+                if (!StageBytes(targetPath, data, size, staged, error, options.siblingPath))
                 {
                     return false;
                 }
+                if (options.beforeCommit && !options.beforeCommit()) return false;
                 std::wstring commitError;
                 if (!Commit(staged, commitError))
                 {

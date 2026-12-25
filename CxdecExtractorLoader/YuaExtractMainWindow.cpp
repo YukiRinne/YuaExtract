@@ -9,6 +9,7 @@
 #include "YuaExtractMainWindow.h"
 
 #include "DesktopJob.h"
+#include "DesktopSettings.h"
 #include "DesktopProtocol.h"
 #include "DesktopWorkspace.h"
 #include "ExtensionSet.h"
@@ -333,7 +334,8 @@ namespace
     {
         HINSTANCE Instance = nullptr;
         HWND Window = nullptr;
-        bool RichEditAvailable = false;
+        bool LegacyRequested = false;
+        bool LegacyReady = false;
         std::wstring RichEditClass;
 
         HFONT FontUi = nullptr;
@@ -422,10 +424,10 @@ namespace
     namespace Bridge
     {
         bool UsingWebView();
-        HWND HostWindow();
         bool OnlineWorkActive();
-        bool CloseConfirmed();
-        int LayoutOffsetX();
+        DesktopJob* ActiveJob(UiContext& context);
+        bool AwaitingPage();
+        bool ConfirmClose(HWND owner, const wchar_t* message);
         void Attach(UiContext& context);
         void Detach();
         void Resize(UiContext& context);
@@ -433,7 +435,6 @@ namespace
         void HandlePush(UiContext& context);
         bool PollOnlineWork(UiContext& context, UINT_PTR timer);
         bool TryStopOnlineWork(DWORD timeout = 0);
-        void SetForcedLegacy(bool enabled);
         void NotifyWorkspace(UiContext& context);
         void NotifyLibrary(UiContext& context);
         void NotifyUi(UiContext& context, const wchar_t* reason);
@@ -771,41 +772,33 @@ namespace
         return text;
     }
 
-    // 刷新清单时保留有效选择。列表框只是投影，WebView 模式下可以没有控件。
-    void RefillTitleList(UiContext& context)
+    void RenderList(HWND list, const std::vector<std::wstring>& items, const std::wstring& selected)
     {
-        HWND titles = ::GetDlgItem(context.Window, IDC_YUA_LIB_TITLES);
-        if (titles)
+        if (!list) return;
+        ::SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        for (const auto& item : items)
         {
-            ::SendMessageW(titles, LB_RESETCONTENT, 0, 0);
-        }
-        const auto found = context.Catalog.titles.find(context.SelectedPublisher);
-        if (found == context.Catalog.titles.end())
-        {
-            context.SelectedTitle.clear();
-            return;
-        }
-        const auto& items = found->second;
-        const auto selected = std::find(items.begin(), items.end(), context.SelectedTitle);
-        if (selected == items.end())
-        {
-            context.SelectedTitle.clear();
-        }
-        if (!titles)
-        {
-            return;
-        }
-        for (const std::wstring& title : items)
-        {
-            ::SendMessageW(titles, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(title.c_str()));
-        }
-        if (selected != items.end())
-        {
-            ::SendMessageW(titles, LB_SETCURSEL, static_cast<WPARAM>(selected - items.begin()), 0);
+            const auto index = ::SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
+            if (index >= 0 && item == selected) ::SendMessageW(list, LB_SETCURSEL, index, 0);
         }
     }
 
-    // 扫库清单，填会社/作品两个列表框。库根不存在不算错（内核返回空清单）。
+    void RefillTitleList(const UiContext& context)
+    {
+        const auto found = context.Catalog.titles.find(context.SelectedPublisher);
+        static const std::vector<std::wstring> empty;
+        RenderList(::GetDlgItem(context.Window, IDC_YUA_LIB_TITLES),
+                   found == context.Catalog.titles.end() ? empty : found->second, context.SelectedTitle);
+    }
+
+    void RenderLegacyLibrary(const UiContext& context)
+    {
+        if (!context.LegacyReady) return;
+        RenderList(::GetDlgItem(context.Window, IDC_YUA_LIB_PUBLISHERS),
+                   context.Catalog.publishers, context.SelectedPublisher);
+        RefillTitleList(context);
+    }
+
     void RefreshLibrary(UiContext& context)
     {
         if (context.LibraryRoot.empty())
@@ -813,35 +806,18 @@ namespace
             context.LibraryRoot = ExtensionSet::DefaultLibraryRoot(Host::LoaderDirectory());
         }
         context.Catalog = ExtensionSet::EnumerateLibrary(context.LibraryRoot);
-
-        HWND publishers = ::GetDlgItem(context.Window, IDC_YUA_LIB_PUBLISHERS);
-        if (publishers)
-        {
-            ::SendMessageW(publishers, LB_RESETCONTENT, 0, 0);
-        }
-        int selected = -1;
-        int index = 0;
-        for (const std::wstring& publisher : context.Catalog.publishers)
-        {
-            if (publishers)
-            {
-                ::SendMessageW(publishers, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(publisher.c_str()));
-            }
-            if (publisher == context.SelectedPublisher)
-            {
-                selected = index;
-            }
-            ++index;
-        }
-        if (selected < 0)
+        const auto& publishers = context.Catalog.publishers;
+        if (std::find(publishers.begin(), publishers.end(), context.SelectedPublisher) == publishers.end())
         {
             context.SelectedPublisher.clear();
         }
-        if (publishers && selected >= 0)
+        const auto titles = context.Catalog.titles.find(context.SelectedPublisher);
+        if (titles == context.Catalog.titles.end() ||
+            std::find(titles->second.begin(), titles->second.end(), context.SelectedTitle) == titles->second.end())
         {
-            ::SendMessageW(publishers, LB_SETCURSEL, static_cast<WPARAM>(selected), 0);
+            context.SelectedTitle.clear();
         }
-        RefillTitleList(context);
+        RenderLegacyLibrary(context);
         Bridge::NotifyLibrary(context);
         Bridge::NotifyUi(context, L"selection");
     }
@@ -2391,6 +2367,11 @@ namespace
 
     void UpdateOverview(UiContext& context)
     {
+        if (!context.LegacyReady)
+        {
+            Bridge::NotifyWorkspace(context);
+            return;
+        }
         std::vector<TextRun> runs;
         switch (context.ActiveTab)
         {
@@ -2434,8 +2415,6 @@ namespace
             view = ::GetDlgItem(context.Window, IDC_YUA_PAGE);
         }
         SetViewRuns(view, &context, runs, false);
-        // 概览内容真的变了：把工作区快照同步给 WebView2（未启用时是空操作）。
-        Bridge::NotifyWorkspace(context);
     }
 
     void UpdateLogView(UiContext& context)
@@ -2491,9 +2470,7 @@ namespace
         {
             return;
         }
-        // WebView2 占满客户区时，Win32 控件整体左移 32000 像素：句柄、可见性、文本、
-        // 命令全部原样保留（拖放 / 键盘 / 自动化仍能投递），只是不能从视觉上透出来。
-        ::SetWindowPos(control, nullptr, x + Bridge::LayoutOffsetX(), y, width, height,
+        ::SetWindowPos(control, nullptr, x, y, width, height,
                        SWP_NOZORDER | SWP_NOACTIVATE | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     }
 
@@ -2696,10 +2673,6 @@ namespace
     BOOL CALLBACK HideChildForErase(HWND child, LPARAM lParam)
     {
         const HWND main = reinterpret_cast<HWND>(lParam);
-        if (child == Bridge::HostWindow())
-        {
-            return TRUE;
-        }
         if (main != nullptr && ::GetParent(child) != main)
         {
             return TRUE;
@@ -2737,6 +2710,7 @@ namespace
 
     void LayoutWindow(UiContext& context)
     {
+        if (!context.LegacyReady) return;
         HWND window = context.Window;
         // 隐藏会顺手把键盘焦点带走，所以先记下来，等控件都显示回来再还回去
         //（否则在目标游戏输入框里改到一半、动一下窗口大小，光标就没了）。
@@ -3014,6 +2988,7 @@ namespace
     // 用 ID 逐个开关而不是整窗禁用：日志、页签、概览还要能正常看。
     void SetJobInteractionLocked(UiContext& context, bool locked)
     {
+        if (!context.LegacyReady) return;
         for (const int id : kJobSensitiveIds)
         {
             HWND control = ::GetDlgItem(context.Window, id);
@@ -3066,6 +3041,7 @@ namespace
 
     void SyncTargetFromEdit(UiContext& context)
     {
+        if (!context.LegacyReady) return;
         const HWND edit = ::GetDlgItem(context.Window, IDC_YUA_EXE_EDIT);
         if (!edit) return;
         const auto text = GetControlText(edit);
@@ -3493,7 +3469,7 @@ namespace
     void PollJob(UiContext& context, UINT_PTR timer)
     {
         SetJob& job = context.Job;
-        if (context.Closing || context.ClosePending || context.JobDoneUi) return;
+        if (context.Closing || context.ClosePending || context.JobDoneUi || Bridge::AwaitingPage()) return;
         if (!job.Lifecycle.TryFinish(timer))
         {
             DesktopProgress progress;
@@ -3526,7 +3502,7 @@ namespace
                 Flag = false;
                 WebViewFlag = PrevWebView;
             }
-        } doneUiGuard(context.JobDoneUi, context.InWebViewRequest, job.FromWebView);
+        } doneUiGuard(context.JobDoneUi, context.InWebViewRequest, job.FromWebView && Bridge::UsingWebView());
 
         const JobKind kind = job.Kind;
         job.Kind = JobKind::None;
@@ -3931,9 +3907,10 @@ namespace
     }
 
     // 首页功能三个按钮是互斥模式选择：选中项决定主流程三步的文案与行为。
-    void ApplyMode(UiContext& context, ActiveMode mode)
+    void RenderLegacyMode(UiContext& context)
     {
-        context.Mode = mode;
+        if (!context.LegacyReady) return;
+        const auto mode = context.Mode;
         const struct
         {
             int Id;
@@ -3954,6 +3931,12 @@ namespace
             }
         }
         UpdateStepButtons(context);
+    }
+
+    void ApplyMode(UiContext& context, ActiveMode mode)
+    {
+        context.Mode = mode;
+        RenderLegacyMode(context);
         context.Workspace.StageNote = std::wstring(L"已选择") + ModeName(mode);
         context.RenderedOverview.clear();
         UpdateHint(context);
@@ -5673,17 +5656,6 @@ namespace
         return url.empty() ? std::wstring(L"（基址不可用，拼不出请求地址）") : url;
     }
 
-    // 打开弹窗时填进「仓库地址」框里的初始文字。
-    //
-    // **这一行是 task-1 "原始串"接口的接入点**：§14.5 要求弹窗显示当前基址，而
-    // ResolveRepositoryBase() 返回的是**归一化后**的值 —— 配置里写的是 http/ftp 时它返回空串，
-    // 框就会变成空的，用户等于看见"我从没填过地址"（这就是 P-2 的现象）。
-    // task-1 把"配置里的原文"那条路补出来之后，把这一行换成那个接口即可，其余逻辑不用动。
-    std::wstring ConfiguredEndpointText()
-    {
-        return Online::ResolveRepositoryBase();
-    }
-
     // 「仓库地址」框里的原文（用户敲什么就是什么，**不**先归一化）。
     std::wstring RawEndpointText(const OnlineDialogState& state)
     {
@@ -6506,7 +6478,7 @@ namespace
                 // 弹窗必须显示当前基址（§14.5）：否则"点了没反应却不知道在打哪个地址"。
                 // 填的是**配置里的原文**（见 ConfiguredEndpointText）—— 用归一化后的生效值填，
                 // 配置写成 http/ftp 时这里会是空的，用户等于看见"我从没填过地址"（验证 P-2）。
-                ::SetWindowTextW(endpoint, ConfiguredEndpointText().c_str());
+                ::SetWindowTextW(endpoint, Online::ConfiguredRepositoryBase().c_str());
 
                 PlaceOnlineControl(CreateButton(hwnd, &context, IDC_YUA_ONLINE_REFRESH, L"拉取索引"),
                                    width - 22 - buttonWidth, y - 1, buttonWidth, 26);
@@ -6702,7 +6674,7 @@ namespace
         state.Context = &context;
         // 生效基址 = 配置解析出来的那个（环境变量 → ini → 常量，§14.5 的顺序在内核里）。
         // 它是**归一化之后**的值：配置里写的是 http/ftp 时它就在这里变成空串，
-        // 所以弹窗显示基址用的是另一条路（ConfiguredEndpointText 的原文），两者不要混用。
+        // 所以弹窗显示基址用的是另一条路（ConfiguredRepositoryBase 的原文），两者不要混用。
         state.EffectiveBase = Online::ResolveRepositoryBase();
 
         RECT rect{ 0, 0, kOnlineDialogWidth, kOnlineDialogHeight };
@@ -6760,6 +6732,7 @@ namespace
 
     void UpdateHint(UiContext& context)
     {
+        if (!context.LegacyReady) return;
         HWND hint = ::GetDlgItem(context.Window, IDC_YUA_HINT);
         if (!hint)
         {
@@ -6795,17 +6768,9 @@ namespace
             {
                 if (Restore::IsRestoreRunning(context.RestoreWindow))
                 {
-                    if (!Bridge::CloseConfirmed())
-                    {
-                        Bridge::RequestConfirm(
-                            L"close-app",
-                            L"确认关闭",
-                            L"资源名还原正在运行。关闭主程序会中止它（已复制出去的文件保留）。\r\n\r\n确认关闭？",
-                            L"确认关闭",
-                            L"取消",
-                            true);
+                    if (!Bridge::ConfirmClose(context.Window,
+                            L"资源名还原正在运行。关闭主程序会中止它（已复制出去的文件保留）。\r\n\r\n确认关闭？"))
                         return false;
-                    }
                     Restore::StopRestoreRun(context.RestoreWindow);
                 }
                 ::DestroyWindow(context.RestoreWindow);
@@ -6831,6 +6796,59 @@ namespace
         }
         ::DestroyWindow(context.Window);
         return true;
+    }
+
+    // 原生控件只在强制 Win32 或 WebView2 回退时创建。重建视图只读取当前状态。
+    void OpenLegacyView(UiContext& context)
+    {
+        if (context.LegacyReady || !::IsWindow(context.Window)) return;
+        if (::LoadLibraryW(L"Msftedit.dll")) context.RichEditClass = L"RICHEDIT50W";
+        else if (::LoadLibraryW(L"Riched20.dll")) context.RichEditClass = L"RichEdit20W";
+        context.FontUi = CreateUiFont(9, false);
+        context.FontBold = CreateUiFont(9, true);
+        context.FontMono = ::CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                          CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+        context.WhiteBrush = ::CreateSolidBrush(RGB(255, 255, 255));
+        context.CanvasBrush = ::CreateSolidBrush(kColorBgCanvas);
+        context.LogBrush = ::CreateSolidBrush(kColorLogBackground);
+
+        CreateControls(context);
+        context.LegacyReady = true;
+        Host::EnableDropOnWindow(context.Window);
+        ::SetDlgItemTextW(context.Window, IDC_YUA_EXE_EDIT, context.Workspace.Paths.GameExe.c_str());
+        RenderLegacyLibrary(context);
+        RenderLegacyMode(context);
+        SetJobInteractionLocked(context, JobBusy(context));
+        if (context.RestoreWindow && ::IsWindow(context.RestoreWindow))
+        {
+            // 从网页退回时，后台还原窗口的状态也需要可见。
+            if (Restore::IsRestoreRunning(context.RestoreWindow))
+                Restore::ShowRestoreWindow(context.Instance, Restore::WindowOptions{});
+            else
+            {
+                Restore::CloseRestoreWindow(context.RestoreWindow);
+                context.RestoreWindow = nullptr;
+            }
+        }
+        if (const auto* job = Bridge::ActiveJob(context))
+        {
+            const auto progress = job->Snapshot();
+            SetTaskProgress(context, progress.Percent);
+            const bool cancelling = job->Cancelled();
+            SetTaskText(context, cancelling ? L"正在取消……" : progress.Stage);
+            ::EnableWindow(::GetDlgItem(context.Window, IDC_YUA_TASK_CANCEL), !cancelling);
+        }
+        else if (context.BatchWasBusy || context.Batch.Busy())
+        {
+            // 网页已接收过当前修订，刚创建的原生控件仍需一次完整快照。
+            Bridge::PollBatch(context, true);
+        }
+        LayoutWindow(context);
+        UpdateHint(context);
+        context.RenderedOverview.clear();
+        UpdateOverview(context);
+        RedrawAllControls(context);
     }
 
     // ---------- 窗口过程 ----------
@@ -6862,35 +6880,30 @@ namespace
         {
             case WM_CREATE:
             {
-                context->FontUi = CreateUiFont(9, false);
-                context->FontBold = CreateUiFont(9, true);
-                context->FontMono = ::CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                                  CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
-                context->WhiteBrush = ::CreateSolidBrush(RGB(255, 255, 255));
-                context->CanvasBrush = ::CreateSolidBrush(kColorBgCanvas);
-                context->LogBrush = ::CreateSolidBrush(kColorLogBackground);
-
-                CreateControls(*context);
+                const auto config = Online::ConfigFilePath();
+                Host::LogLine(Log::Level::Info, L"[desktop] config " + config);
+                DesktopSettings::OnlinePreferences preferences;
+                std::wstring error;
+                if (!DesktopSettings::ReadOnline(config, preferences, error))
+                    Host::LogLine(Log::Level::Warn, L"[desktop] config-read-failed " + error);
                 RefreshLibrary(*context);
-                // 默认仍是「传统动态模式」：老用户的既有行为不变，要新模式自己点。
-                ApplyMode(*context, ActiveMode::Classic);
-                Host::EnableDropOnWindow(hwnd);
-                LayoutWindow(*context);
-                UpdateHint(*context);
-                UpdateOverview(*context);
                 ::SetTimer(hwnd, kRefreshTimerId, kRefreshIntervalMs, nullptr);
-                // WebView2 壳：起不来就留在纯 Win32 界面（fail-closed，不伪造数据）。
-                Bridge::Attach(*context);
+                if (context->LegacyRequested)
+                {
+                    OpenLegacyView(*context);
+                    Host::LogLine(Log::Level::Info, L"[desktop] legacy-forced");
+                }
+                else
+                {
+                    Host::EnableDropOnWindow(hwnd);
+                    Bridge::Attach(*context);
+                }
                 return 0;
             }
 
             case WM_ERASEBKGND:
             {
-                if (Bridge::UsingWebView())
-                {
-                    return 1;
-                }
+                if (!context->LegacyReady) return 1;
                 PaintMainWindowCanvas(reinterpret_cast<HDC>(wParam), *context);
                 return 1;
             }
@@ -6899,7 +6912,7 @@ namespace
             {
                 PAINTSTRUCT ps{};
                 HDC dc = ::BeginPaint(hwnd, &ps);
-                if (!Bridge::UsingWebView())
+                if (context->LegacyReady)
                 {
                     PaintMainWindowCanvas(dc, *context);
                 }
@@ -7060,6 +7073,11 @@ namespace
 
             case WM_TIMER:
             {
+                if (wParam == Bridge::kHandshakeTimer)
+                {
+                    Bridge::CheckHandshake();
+                    return 0;
+                }
                 if (context->Job.Lifecycle.Matches(wParam))
                 {
                     PollJob(*context, wParam);
@@ -7071,7 +7089,8 @@ namespace
                     Bridge::PollBatch(*context);
                     return 0;
                 }
-                if (wParam == kClosePollTimerId)
+                // 关闭轮询定时器未能建立时，已有的刷新定时器也能回收已退出的任务。
+                if (wParam == kClosePollTimerId || (context->ClosePending && wParam == kRefreshTimerId))
                 {
                     if (!context->ClosePending)
                     {
@@ -7105,6 +7124,8 @@ namespace
                 {
                     break;
                 }
+                Bridge::CheckHandshake();
+                Bridge::HandlePush(*context);
                 ReceiveWorkspaceProbe(*context); // 通知丢失时也能回收结果。
                 if (context->RestoreWindow && !::IsWindow(context->RestoreWindow))
                 {
@@ -7132,6 +7153,10 @@ namespace
                 return 0;
             }
 
+            case Bridge::kFallbackMessage:
+                Bridge::OpenFallback(*context);
+                return 0;
+
             case Bridge::kPushMessage:
             {
                 // 后台线程只入队；真正的 PostWebMessageAsJson 必须在这里（UI 线程）做。
@@ -7141,6 +7166,7 @@ namespace
 
             case WM_COMMAND:
             {
+                if (!context->LegacyReady) return 0;
                 const int command = LOWORD(wParam);
                 if (context->Closing)
                 {
@@ -7296,10 +7322,16 @@ namespace
                         return 0;
 
                     case IDC_YUA_TASK_CANCEL:
-                        if (context->Job.Lifecycle.Active())
+                        if (context->Batch.Busy())
                         {
-                            context->Job.Lifecycle.Cancel();
-                            SetTaskText(*context, L"正在取消……（内核按条检查取消标志）");
+                            context->Batch.Cancel();
+                            Bridge::PollBatch(*context, true);
+                        }
+                        else if (auto* job = Bridge::ActiveJob(*context))
+                        {
+                            job->Cancel();
+                            SetTaskText(*context, L"正在取消……");
+                            ::EnableWindow(::GetDlgItem(hwnd, IDC_YUA_TASK_CANCEL), FALSE);
                             Host::LogLine(Log::Level::Warn, L"[YuaExtract] 已请求取消后台任务");
                         }
                         return 0;
@@ -7396,26 +7428,10 @@ namespace
                     ::SetTimer(hwnd, kClosePollTimerId, kClosePollIntervalMs, nullptr);
                     return 0;
                 }
-                if (context->Job.Lifecycle.Active() || Bridge::OnlineWorkActive())
+                if (const auto* job = Bridge::ActiveJob(*context))
                 {
-                    if (Bridge::UsingWebView() && !Bridge::CloseConfirmed())
-                    {
-                        context->Closing = false;
-                        Bridge::RequestConfirm(
-                            L"close-app",
-                            L"确认关闭",
-                            L"后台任务仍在运行。"
-                            L"关闭主程序会中止它（已经写出的文件保留）。\r\n\r\n确认关闭？",
-                            L"确认关闭",
-                            L"取消",
-                            true);
-                        return 0;
-                    }
-                    if (!Bridge::CloseConfirmed() &&
-                        !Host::Confirm(hwnd,
-                                       L"后台任务仍在运行。"
-                                       L"关闭主程序会中止它（已经写出的文件保留）。\r\n\r\n确认关闭？",
-                                       L"确认关闭"))
+                    if (!job->Cancelled() && !Bridge::ConfirmClose(hwnd,
+                            L"后台任务仍在运行。关闭主程序会中止它（已经写出的文件保留）。\r\n\r\n确认关闭？"))
                     {
                         context->Closing = false;
                         return 0;
@@ -7471,43 +7487,15 @@ namespace
     }
 }
 
-int RunMainWindow(HINSTANCE instance, const std::wstring& initialExe)
+int RunMainWindow(HINSTANCE instance, const std::wstring& initialExe, bool legacyWin32)
 {
-    // 纯 Win32 回退：命令行 --legacy-win32，或环境变量 YUA_LEGACY_WIN32=1。
-    // 这是排障 / 老系统（没有 WebView2 Runtime）的明确出口，而不是“失败了就偷偷换界面”。
-    {
-        bool forcedLegacy = false;
-        wchar_t env[32]{};
-        if (::GetEnvironmentVariableW(L"YUA_LEGACY_WIN32", env, _countof(env)) > 0)
-        {
-            forcedLegacy = env[0] == L'1' || _wcsicmp(env, L"true") == 0 || _wcsicmp(env, L"yes") == 0;
-        }
-        if (!forcedLegacy && ::wcsstr(::GetCommandLineW(), L"--legacy-win32") != nullptr)
-        {
-            forcedLegacy = true;
-        }
-        Bridge::SetForcedLegacy(forcedLegacy);
-    }
-
     INITCOMMONCONTROLSEX commonControls{ sizeof(commonControls),
                                          ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_DATE_CLASSES };
     ::InitCommonControlsEx(&commonControls);
 
-    // 富文本控件用于概览面板：先 Msftedit，再退 Riched20，最后退普通 EDIT。
-    std::wstring richClass;
-    if (::LoadLibraryW(L"Msftedit.dll"))
-    {
-        richClass = L"RICHEDIT50W";
-    }
-    else if (::LoadLibraryW(L"Riched20.dll"))
-    {
-        richClass = L"RICHEDIT20W";
-    }
-
     static UiContext context;
     context.Instance = instance;
-    context.RichEditClass = richClass;
-    context.RichEditAvailable = !richClass.empty();
+    context.LegacyRequested = legacyWin32;
 
     WNDCLASSEXW windowClass{};
     windowClass.cbSize = sizeof(windowClass);

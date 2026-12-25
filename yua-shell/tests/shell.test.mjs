@@ -7,8 +7,10 @@ import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { chromium } from 'playwright';
 import { build, createServer, preview } from 'vite';
+import { byType } from './protocol.fixtures.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const originalNodeEnv = process.env.NODE_ENV;
 const { YUA_BROWSER_CHANNEL: channel, YUA_BROWSER_EXECUTABLE: executablePath, YUA_PROD_DIST } = process.env;
 const origin = (server) => 'http://127.0.0.1:' + server.address().port;
 let browser;
@@ -31,22 +33,38 @@ before(async () => {
   } else {
     temporary = await mkdtemp(join(tmpdir(), 'yua-shell-test-'));
     production = join(temporary, 'shell');
+    process.env.NODE_ENV = 'production';
     await build({ root, mode: 'production', build: { outDir: production, emptyOutDir: true }, logLevel: 'warn' });
   }
+  // Vite's programmatic build leaves production mode set for subsequent servers in this process.
+  process.env.NODE_ENV = 'development';
   dev = await createServer({ root, server: { host: '127.0.0.1', port: await freePort(), hmr: false } });
+  assert.equal(dev.config.isProduction, false);
   await dev.listen();
   built = await preview({ root, build: { outDir: production }, preview: { host: '127.0.0.1', port: await freePort() } });
   browser = await chromium.launch(executablePath ? { executablePath } : channel ? { channel } : {});
 });
 
 after(async () => {
+  if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+  else process.env.NODE_ENV = originalNodeEnv;
   await browser?.close();
   await dev?.close();
   if (built?.httpServer.listening) await new Promise((done) => built.httpServer.close(done));
   if (temporary) await rm(temporary, { recursive: true, force: true });
 });
 
-async function hostPage(t, { preferences = { locale: 'en' }, ...contextOptions } = {}) {
+function interaction(name, verify) {
+  for (const mode of ['development', 'production']) {
+    test(mode + ' / ' + name, async (t) => {
+      const server = mode === 'development' ? dev : built;
+      const openPage = (options) => hostPage(t, server, options);
+      await verify(openPage);
+    });
+  }
+}
+
+async function hostPage(t, server, { preferences = { locale: 'en' }, ...contextOptions } = {}) {
   const page = await browser.newPage({ reducedMotion: 'reduce', ...contextOptions });
   t.after(() => page.close());
   page.setDefaultTimeout(8000);
@@ -62,7 +80,7 @@ async function hostPage(t, { preferences = { locale: 'en' }, ...contextOptions }
     window.chrome.webview = webview;
     window.testEmit = (data) => webview.dispatchEvent(new MessageEvent('message', { data }));
   }, preferences);
-  await page.goto(origin(dev.httpServer) + '/?nomock=1');
+  await page.goto(origin(server.httpServer) + (server === dev ? '/?nomock=1' : '/'));
   await page.waitForFunction(() => window.testRequests.some(({ message }) => message.type === 'ready'));
   return page;
 }
@@ -87,8 +105,8 @@ const initialSources = [
   { name: 'GitHub', prefix: '', enabled: true },
 ];
 
-test('download source edits wait for a valid native save or reset receipt', async (t) => {
-  const page = await hostPage(t);
+interaction('download source edits wait for a valid native save or reset receipt', async (openPage) => {
+  const page = await openPage();
   await emit(page, {
     type: 'hello',
     info: {
@@ -132,88 +150,136 @@ test('download source edits wait for a valid native save or reset receipt', asyn
   assert.deepEqual(await names(), ['Mirror', 'GitHub']);
 });
 
-test('each drop on the home card sends exactly one command', async (t) => {
-  const page = await hostPage(t);
-  const drop = (name) => page.locator('.col-main .drop-stage').evaluate((node, fileName) => {
+function dropFiles(target, ...names) {
+  return target.evaluate(async (node, fileNames) => {
     const transfer = new DataTransfer();
-    transfer.items.add(new File(['sample'], fileName));
+    for (const name of fileNames) transfer.items.add(new File([], name));
     const start = window.testRequests.length;
     node.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
-    return window.testRequests.slice(start).map(({ message }) => message.type);
-  }, name);
-  assert.deepEqual(await drop('example.exe'), ['setTarget']);
-  assert.deepEqual(await drop('example.xp3'), ['enqueueXp3']);
+    await new Promise(requestAnimationFrame);
+    // Capture every command, including an accidental setTarget from a bubbling archive drop.
+    return window.testRequests.slice(start).map(({ message, objects = [] }) => {
+      const { id, protocolVersion, ...command } = message;
+      return { command, files: objects.map((file) => [file instanceof File, file.name, file.size]) };
+    });
+  }, names);
+}
+
+interaction('each drop on the home card or blank area sends exactly one command', async (openPage) => {
+  const page = await openPage();
+  for (const selector of ['.col-main .drop-stage', '.col-main']) {
+    const target = page.locator(selector);
+    assert.deepEqual(await dropFiles(target, 'example.exe'), [
+      { command: { type: 'setTarget', path: 'example.exe' }, files: [] },
+    ], selector);
+    assert.deepEqual(await dropFiles(target, 'example.xp3'), [
+      { command: { type: 'enqueueXp3', names: ['example.xp3'], fromDrop: true }, files: [[true, 'example.xp3', 0]] },
+    ], selector);
+    const dialog = page.locator('[aria-labelledby="batch-title"]');
+    await dialog.locator('header button').click();
+    await dialog.waitFor({ state: 'hidden' });
+  }
 });
 
-test('mode changes respect busy state and wait for host confirmation', async (t) => {
-  const page = await hostPage(t);
-  await emit(page, {
-    type: 'workspace',
-    workspace: {
-      exe: 'C:/Example/sample.exe', title: 'Example', publisher: null, workspace: 'C:/Example',
-      extractDir: null, hashDir: null, restoreDir: null, reportPath: null, staticHashDir: null,
-      extractReady: false, hashReady: false, hashDirEntries: 0, hashFileEntries: 0,
-      restoreReady: false, staticReady: false, attribution: 'none', restoreRate: null,
-      restoredCount: 0, hashedCount: 0, reportReady: false,
-    },
-  });
+interaction('mode changes respect busy state and wait for host confirmation', async (openPage) => {
+  const page = await openPage();
+  await emit(page, byType.workspace);
   const extension = page.getByRole('radio', { name: 'Extension set' });
   const classic = page.getByRole('radio', { name: 'Classic' });
+  const modeRequests = () => page.evaluate(() => window.testRequests
+    .filter(({ message }) => message.type === 'setMode').map(({ message }) => message.mode));
+
+  // The host can become busy before the page receives its first running snapshot.
+  await extension.click();
+  assert.deepEqual(await modeRequests(), ['extension']);
+  assert.equal(await classic.getAttribute('aria-checked'), 'true');
+  await emit(page, { type: 'toast', level: 'warn', title: 'Mode change rejected', body: 'Batch in progress' });
+  await emit(page, { type: 'uiSync', patch: { mode: 'classic' } });
   const stats = { total: 1, batch: 0, batchTotal: 1, running: 1, done: 0, failed: 0 };
   await emit(page, { type: 'batch', state: 'running', busy: true, tasks: [], stats });
+  await page.getByText('Mode change rejected', { exact: true }).waitFor();
   const dialog = await overlay(page, 'batch');
-  await dialog.locator('header button').click();
-  await dialog.waitFor({ state: 'hidden' });
+  async function hideAndCheckLock() {
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).waitFor();
+    await dialog.locator('header button').click();
+    await dialog.waitFor({ state: 'hidden' });
 
-  // The card's aria-disabled alone can hide a clickable child from Playwright's actionability checks.
-  assert.equal(await extension.evaluate((button) => button.disabled), true);
-  const box = await extension.boundingBox();
-  assert.ok(box);
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  assert.equal(await page.evaluate(() => window.testRequests.some(({ message }) => message.type === 'setMode')), false);
-  assert.equal(await classic.getAttribute('aria-checked'), 'true');
+    // The card's aria-disabled alone can hide a clickable child from Playwright's actionability checks.
+    assert.equal(await extension.evaluate((button) => button.disabled), true);
+    const box = await extension.boundingBox();
+    assert.ok(box);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    assert.deepEqual(await modeRequests(), ['extension']);
+    assert.equal(await classic.getAttribute('aria-checked'), 'true');
+  }
+  await hideAndCheckLock();
+  await page.getByRole('button', { name: 'Batch extract', exact: true }).click();
+  await hideAndCheckLock();
 
   await emit(page, {
     type: 'batch', state: 'completed', busy: false, tasks: [], stats: { ...stats, batch: 1, running: 0, done: 1 },
   });
   await extension.click();
-  const request = await lastRequest(page);
-  assert.equal(request.type, 'setMode');
-  assert.equal(request.mode, 'extension');
+  assert.deepEqual(await modeRequests(), ['extension', 'extension']);
   assert.equal(await classic.getAttribute('aria-checked'), 'true');
   await emit(page, { type: 'uiSync', patch: { mode: 'extension' } });
   await page.getByRole('radio', { name: 'Extension set', checked: true }).waitFor();
 
   await classic.click();
-  assert.equal((await lastRequest(page)).mode, 'classic');
+  assert.deepEqual(await modeRequests(), ['extension', 'extension', 'classic']);
   assert.equal(await extension.getAttribute('aria-checked'), 'true');
   await emit(page, { type: 'uiSync', patch: { mode: 'extension' } });
   assert.equal(await classic.getAttribute('aria-checked'), 'false');
 });
 
-test('host snapshots refresh business fields without changing the active tab or log drawer', async (t) => {
-  const page = await hostPage(t);
+interaction('host snapshots refresh business fields without changing the active tab or log drawer', async (openPage) => {
+  const page = await openPage();
   const make = page.getByRole('tab', { name: 'Make set' });
   const log = page.locator('.log-h');
   await make.click();
   await log.click();
   assert.equal(await log.getAttribute('aria-expanded'), 'true');
-  await emit(page, {
-    type: 'uiSync',
-    patch: { tab: 'home', logOpen: false, sourceOverride: 'C:/Source', testOverride: 'C:/Test' },
-  });
-  await page.getByTitle('C:/Source', { exact: true }).waitFor();
-  assert.ok(await page.getByTitle('C:/Test', { exact: true }).isVisible());
-  assert.equal(await make.getAttribute('aria-selected'), 'true');
-  assert.equal(await log.getAttribute('aria-expanded'), 'true');
+
+  async function checkSnapshot(outcome) {
+    const sourceOverride = 'C:/Source/' + outcome;
+    const testOverride = 'C:/Test/' + outcome;
+    await emit(page, {
+      type: 'uiSync',
+      patch: { ...byType.uiSync.patch, tab: 'home', logOpen: false, sourceOverride, testOverride },
+    });
+    await page.getByTitle(sourceOverride, { exact: true }).waitFor();
+    assert.ok(await page.getByTitle(testOverride, { exact: true }).isVisible(), outcome);
+    assert.equal(await make.getAttribute('aria-selected'), 'true', outcome);
+    assert.equal(await log.getAttribute('aria-expanded'), 'true', outcome);
+  }
+
+  const job = { type: 'job', kind: 'generate-set', status: 'running', progress: 0, text: 'Running' };
+  for (const status of ['success', 'error', 'idle']) {
+    await emit(page, job);
+    await page.locator('.make-main .btn-primary:disabled').waitFor();
+    // The job protocol completes cancellation with cancelling → idle.
+    if (status === 'idle') {
+      await emit(page, { ...byType.job, status: 'cancelling', text: 'Cancelling' });
+      await emit(page, { ...byType.job, text: 'Cancelled' });
+    } else {
+      await emit(page, { ...job, status, progress: 1, text: status });
+    }
+    await checkSnapshot('job-' + status);
+    assert.ok(await page.locator('.make-main .btn-primary').isEnabled());
+  }
+  for (const state of ['completed', 'failed', 'cancelled']) {
+    await emit(page, { ...byType.batch, state: 'running', busy: true });
+    await emit(page, { ...byType.batch, state });
+    await checkSnapshot('batch-' + state);
+  }
   await emit(page, { type: 'uiSync', patch: { tab: 'home' } });
   await emit(page, { type: 'uiSync', patch: { logOpen: false } });
   await page.getByRole('tab', { name: 'Home', selected: true }).waitFor();
   assert.equal(await log.getAttribute('aria-expanded'), 'false');
 });
 
-test('a library selection becomes active only after the host confirms it', async (t) => {
-  const page = await hostPage(t);
+interaction('a library selection becomes active only after the host confirms it', async (openPage) => {
+  const page = await openPage();
   const entry = {
     id: 'Studio/Example', publisher: 'Studio', title: 'Example', path: 'C:/Library/Example',
     contributor: '', version: '1.0', date: '', comment: '', dirCount: 1, fileCount: 2, exceptions: 0,
@@ -232,21 +298,14 @@ test('a library selection becomes active only after the host confirms it', async
   await page.locator('.title-item[aria-selected="false"]').waitFor();
 });
 
-test('batch forwards File objects once, holds the lock after interruption, and retries the same queue', async (t) => {
-  const page = await hostPage(t);
+interaction('batch forwards File objects once, holds the lock after interruption, and retries the same queue', async (openPage) => {
+  const page = await openPage();
   let dialog = await overlay(page, 'batch');
-  await dialog.locator('.batch-drop').evaluate((node) => {
-    const transfer = new DataTransfer();
-    transfer.items.add(new File(['archive'], 'first.xp3'));
-    transfer.items.add(new File(['unrelated'], 'game.exe'));
-    node.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer }));
-  });
-  const uploads = await page.evaluate(() => window.testRequests.filter(({ message }) => message.type === 'enqueueXp3')
-    .map(({ message, objects }) => ({
-      fromDrop: message.fromDrop, names: message.names,
-      files: objects?.map((file) => [file instanceof File, file.name, file.size]),
-    })));
-  assert.deepEqual(uploads, [{ fromDrop: true, names: ['first.xp3'], files: [[true, 'first.xp3', 7]] }]);
+  const target = dialog.locator('.batch-drop');
+  assert.deepEqual(await dropFiles(target, 'game.exe'), []);
+  assert.deepEqual(await dropFiles(target, 'first.xp3', 'game.exe'), [
+    { command: { type: 'enqueueXp3', names: ['first.xp3'], fromDrop: true }, files: [[true, 'first.xp3', 0]] },
+  ]);
 
   const batch = (state, busy, status) => emit(page, {
     type: 'batch', state, busy, tasks: [{ id: '1', file: 'first.xp3', status, progress: 0, detail: '', size: '' }],
@@ -283,8 +342,8 @@ async function checkInk(page, inkMode, ink, effective) {
   }, { inkMode, ink, effective });
 }
 
-test('text color migrates old settings and persists explicit choices across reload and theme changes', async (t) => {
-  const page = await hostPage(t);
+interaction('text color migrates old settings and persists explicit choices across reload and theme changes', async (openPage) => {
+  const page = await openPage();
   for (const legacy of [...stockInk, 'invalid', '#12AB34']) {
     await page.evaluate((ink) => localStorage.setItem('yua-shell-prefs', JSON.stringify({ locale: 'en', theme: 'dark', ink })), legacy);
     await page.reload();
@@ -314,8 +373,8 @@ test('text color migrates old settings and persists explicit choices across relo
   await checkInk(page, 'auto', '#1f1d23', '#ebeaee');
 });
 
-test('restore failure preserves and copies complete multiline diagnostics', async (t) => {
-  const page = await hostPage(t);
+interaction('restore failure preserves and copies complete multiline diagnostics', async (openPage) => {
+  const page = await openPage();
   const diagnostic = ['Cannot write output', ...Array.from({ length: 24 }, (_, i) => 'Entry ' + i)].join('\n');
   await overlay(page, 'restore');
   await emit(page, { type: 'job', kind: 'restore', status: 'error', progress: 0, text: 'Restore failed', error: diagnostic });
@@ -397,8 +456,8 @@ for (const { width, height, locale, theme } of [
   { width: 560, height: 376, locale: 'en', theme: 'dark' },
   { width: 480, height: 320, locale: 'zh', theme: 'light' },
 ]) {
-  test('title bar controls and dragging work at ' + width + 'px (' + locale + ', ' + theme + ')', async (t) => {
-    const page = await hostPage(t, { preferences: { locale, theme }, viewport: { width, height } });
+  interaction('title bar controls and dragging work at ' + width + 'px (' + locale + ', ' + theme + ')', async (openPage) => {
+    const page = await openPage({ preferences: { locale, theme }, viewport: { width, height } });
     const names = titlebarLabels[locale];
     const header = page.locator('.titlebar');
     await header.waitFor();
